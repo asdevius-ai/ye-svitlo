@@ -8,12 +8,12 @@ crons = ["*/5 * * * *"]
 [vars]
 APP_URL = "https://asdevius-ai.github.io/ye-svitlo/"
 VAPID_SUBJECT = "https://asdevius-ai.github.io/ye-svitlo/"
-VAPID_PUBLIC_KEY = "SET_BY_SETUP"
+VAPID_PUBLIC_KEY = "BODUr33FKjjVDbYIaVEzvEhbqAjxVCGPUeVekrK1gOj1zlXBW578kCIEvUuV4JlD20EBxdwOthmqj0ioUfkNoTU"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "ye-svitlo"
-database_id = "SET_BY_SETUP"
+database_id = "ef1f81e6-eb27-4cca-a8aa-2fa9cfa1aeb6"
 
 [observability]
 enabled = true
