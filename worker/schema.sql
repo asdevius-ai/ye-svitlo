@@ -1,0 +1,23 @@
+CREATE TABLE IF NOT EXISTS subs (
+  id TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  settings TEXT NOT NULL,
+  created INTEGER NOT NULL,
+  updated INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sent (
+  sub_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated INTEGER NOT NULL
+);

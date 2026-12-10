@@ -1,0 +1,19 @@
+name = "ye-svitlo"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+APP_URL = "https://asdevius-ai.github.io/ye-svitlo/"
+VAPID_SUBJECT = "https://asdevius-ai.github.io/ye-svitlo/"
+VAPID_PUBLIC_KEY = "SET_BY_SETUP"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ye-svitlo"
+database_id = "SET_BY_SETUP"
+
+[observability]
+enabled = true

@@ -1,0 +1,74 @@
+// Збір актуальних даних з hoe.com.ua.
+import { addDays, todayKyiv } from '../../web/js/core.js';
+import { findGpvPosts, hasNextPage, parseGpvHtml, parsePlanned } from './parse.js';
+
+const BASE = 'https://hoe.com.ua';
+const UA = { 'User-Agent': 'Mozilla/5.0 (compatible; ye-svitlo/1.0; +https://github.com)', 'Accept-Language': 'uk' };
+const REM_KHMELNYTSKYI = '21';
+const CITY_PREFIX = 'м. Хмельницький';
+
+async function getText(url, init = {}) {
+  const res = await fetch(url, { ...init, headers: { ...UA, ...(init.headers || {}) } });
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${url}`);
+  return res.text();
+}
+
+function dmy(date) {
+  const [y, m, d] = date.split('-');
+  return `${d}.${m}.${y}`;
+}
+
+export async function collectPlanned(today) {
+  const range = `${dmy(today)} - ${dmy(addDays(today, 5))}`;
+  const all = [];
+  for (let page = 1; page <= 6; page++) {
+    const body = new URLSearchParams({ TypeId: '2', RemId: REM_KHMELNYTSKYI, PageNumber: String(page), DateRange: range });
+    const html = await getText(`${BASE}/shutdown/eventlist`, {
+      method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    all.push(...parsePlanned(html));
+    if (!hasNextPage(html, page)) break;
+  }
+  return all
+    .filter((p) => p.city.startsWith(CITY_PREFIX) && p.end > Date.now() - 3600_000)
+    .map(({ kind, start, end, streets }) => ({ kind, start, end, streets }));
+}
+
+/** Повний знімок: { days: {date: {queues, updated, note}}, planned: [...], sources, errors, fetchedAt } */
+export async function collectSchedule(now = Date.now()) {
+  const today = todayKyiv(now);
+  const yesterday = addDays(today, -1);
+  const days = {};
+  const sources = [];
+  const errors = [];
+
+  // 1) Пости «Прогноз ГПВ на …» з головної (новіші першими): там з'являється графік на завтра.
+  try {
+    const home = await getText(`${BASE}/`);
+    const posts = findGpvPosts(home, today).filter((p) => !p.date || p.date >= today).slice(0, 3);
+    for (const p of posts) {
+      try {
+        const parsed = parseGpvHtml(await getText(BASE + p.href), today);
+        for (const [date, day] of Object.entries(parsed)) {
+          if (date >= today && !days[date]) { days[date] = { ...day, source: BASE + p.href }; }
+        }
+        sources.push(p.href);
+      } catch (e) { errors.push(String(e.message || e)); }
+    }
+  } catch (e) { errors.push(String(e.message || e)); }
+
+  // 2) Сторінка «Погодинні відключення» — запасне джерело на сьогодні.
+  try {
+    const url = `${BASE}/page/pogodinni-vidkljuchennja`;
+    const parsed = parseGpvHtml(await getText(url), today);
+    for (const [date, day] of Object.entries(parsed)) {
+      if (date > yesterday && !days[date]) days[date] = { ...day, source: url };
+    }
+    sources.push('/page/pogodinni-vidkljuchennja');
+  } catch (e) { errors.push(String(e.message || e)); }
+
+  let planned = [];
+  try { planned = await collectPlanned(today); } catch (e) { errors.push(String(e.message || e)); }
+
+  return { days, planned, sources, errors, fetchedAt: now };
+}

@@ -1,0 +1,659 @@
+import { API_BASE } from './config.js';
+import {
+  QUEUES, addDays, dayRanges, fmtDateHuman, fmtDuration, fmtHours, fmtMinutes, fmtTime,
+  kyivParts, normHouse, normStreet, plannedFor, statusAt, todayKyiv,
+} from './core.js';
+
+// ---------- Стан ----------
+const LS = 'ye-svitlo:v1';
+const LS_SCHEDULE = 'ye-svitlo:schedule';
+const DEFAULT_NOTIF = { enabled: false, beforeOff: 15, beforeOn: 0, onChange: true, digest: null, quiet: null };
+const HOE_QUEUE_URL = 'https://hoe.com.ua/shutdown/queue';
+const HOE_BOT_URL = 'https://hoe.com.ua/post/chat-boti-mesendzher.html';
+const HOE_GPV_URL = 'https://hoe.com.ua/page/pogodinni-vidkljuchennja';
+
+const state = loadState();
+let schedule = loadJson(LS_SCHEDULE);
+let loading = false;
+let loadError = null;
+let tab = 'home';
+let queuesDay = 'today';
+let addresses = null; // { streets, sourceDate }
+let addressIndex = null;
+let sheet = null; // стан відкритого аркуша
+let pushStatus = null; // 'denied' | 'error' | null
+
+function loadJson(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } }
+function loadState() {
+  const s = loadJson(LS) || {};
+  return { places: Array.isArray(s.places) ? s.places : [], active: s.active || null, installDismissed: !!s.installDismissed, notif: { ...DEFAULT_NOTIF, ...(s.notif || {}) } };
+}
+function save() { localStorage.setItem(LS, JSON.stringify(state)); }
+
+const configured = () => !!API_BASE && !API_BASE.includes('WORKERS_SUBDOMAIN');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const $ = (sel, root = document) => root.querySelector(sel);
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).slice(0, 36);
+
+function activePlace() {
+  return state.places.find((p) => p.id === state.active) || state.places[0] || null;
+}
+
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isAndroid = /Android/i.test(navigator.userAgent);
+const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+// Встановлення на Android / Chrome: браузер дає подію, яку можна викликати кнопкою.
+let installPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; render(); });
+window.addEventListener('appinstalled', () => { installPrompt = null; toast('Застосунок встановлено ✅'); render(); });
+
+async function promptInstall() {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  const { outcome } = await installPrompt.userChoice.catch(() => ({}));
+  if (outcome === 'accepted') installPrompt = null;
+  render();
+}
+
+/** Банер «Встановіть застосунок» або null, якщо вже встановлено чи нема чого показати. */
+function installBannerHtml({ dismissible = false } = {}) {
+  if (isStandalone()) return '';
+  const close = dismissible ? '<button class="banner-close" id="install-dismiss" aria-label="Закрити">✕</button>' : '';
+  if (installPrompt) {
+    return `<div class="banner">${close}<div class="b-icon">📲</div><div class="grow"><div class="b-title">Встановіть застосунок</div>
+      <div class="b-text">Іконка на головному екрані, відкривається без браузера, сповіщення приходять надійніше.</div>
+      <button class="btn small" id="install-btn">Встановити</button></div></div>`;
+  }
+  if (isAndroid) {
+    return `<div class="banner">${close}<div class="b-icon">📲</div><div class="grow"><div class="b-title">Додайте на головний екран</div>
+      <div class="b-text">Меню браузера <b>⋮</b> → «Встановити застосунок» або «Додати на головний екран».</div></div></div>`;
+  }
+  if (isIOS) {
+    return `<div class="banner">${close}<div class="b-icon">📲</div><div class="grow"><div class="b-title">Додайте на початковий екран</div>
+      <div class="b-text">«Поділитися» ${shareIcon} у Safari → «На початковий екран». Без цього iPhone не показує сповіщення.</div></div></div>`;
+  }
+  return '';
+}
+
+function bindInstallBanner(root) {
+  const b = $('#install-btn', root); if (b) b.onclick = promptInstall;
+  const d = $('#install-dismiss', root); if (d) d.onclick = () => { state.installDismissed = true; save(); render(); };
+}
+
+// ---------- Дані ----------
+async function fetchSchedule({ quiet = false } = {}) {
+  if (!configured()) { loadError = 'Сервер ще не налаштовано (js/config.js).'; render(); return; }
+  if (loading) return;
+  loading = true;
+  if (!quiet) renderRefreshing();
+  try {
+    const res = await fetch(`${API_BASE}/api/schedule`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    schedule = await res.json();
+    localStorage.setItem(LS_SCHEDULE, JSON.stringify(schedule));
+    loadError = null;
+  } catch {
+    loadError = navigator.onLine === false ? 'Немає інтернету — показую збережений графік.' : 'Не вдалося оновити графік. Показую збережений.';
+  } finally {
+    loading = false;
+    render();
+  }
+}
+
+async function loadAddresses() {
+  if (addresses) return addresses;
+  const res = await fetch('data/addresses.json');
+  addresses = await res.json();
+  addressIndex = Object.keys(addresses.streets).map((name) => {
+    const norm = normStreet(name);
+    return { name, norm, core: norm.replace(/^(вул|пров|проїзд|просп|пр-т|пл|б-р|бульв|туп|узвіз)\.?\s*/, '') };
+  });
+  return addresses;
+}
+
+// ---------- Дрібні компоненти ----------
+function barHtml(ranges, { now = null, small = false } = {}) {
+  const ticks = [6, 12, 18].map((h) => `<div class="tick" style="left:${(h / 24) * 100}%"></div>`).join('');
+  const segs = ranges.map((r) => {
+    const planned = r.kinds?.includes('planned') && !r.kinds?.includes('gpv');
+    return `<div class="seg${planned ? ' planned' : ''}" style="left:${r.from / 14.4}%;width:${(r.to - r.from) / 14.4}%"></div>`;
+  }).join('');
+  const nowM = now != null ? `<div class="now" style="left:${now / 14.4}%"></div>` : '';
+  return `<div class="bar${small ? ' small' : ''}">${ticks}${segs}${nowM}</div>`;
+}
+
+const hoursLabels = () => `<div class="hours"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>`;
+
+const switchHtml = (id, checked, disabled = false) =>
+  `<label class="switch"><input type="checkbox" id="${id}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span></span></label>`;
+
+const refreshIcon = `<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>`;
+const shareIcon = `<svg class="share-icon" viewBox="0 0 15 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 1v10M4 4.5 7.5 1 11 4.5M5 7.5H2.5v9h10v-9H10"/></svg>`;
+
+function toast(text, ms = 2600) {
+  const t = $('#toast');
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+function placeSubtitle(p) {
+  const addr = p.street ? `${p.street}, ${p.house}` : 'без адреси';
+  return `Черга ${p.queue} · ${addr}`;
+}
+
+// ---------- Головна ----------
+function statusCardHtml(place) {
+  const now = Date.now();
+  const today = todayKyiv(now);
+  if (!schedule) {
+    return `<div class="status unknown"><div class="icon">⏳</div><div class="headline">${loadError ? 'Немає даних' : 'Завантаження…'}</div><div class="sub">${esc(loadError || 'Отримую графік від обленерго')}</div></div>`;
+  }
+  const st = statusAt(schedule, place, now);
+  const todayKnown = !!schedule.days?.[today] || plannedFor(schedule, place).length > 0;
+  const badge = `<div class="place">${esc(place.name)} · ${esc(place.queue)}</div>`;
+
+  if (st.current) {
+    const tail = st.current.end >= st.knownUntil ? ' (кінець відомого графіка)' : '';
+    const planned = st.current.kinds.includes('planned') && !st.current.kinds.includes('gpv');
+    return `<div class="status off">${badge}<div class="icon">🕯️</div>
+      <div class="headline">Світла немає</div>
+      <div class="sub">${planned ? 'Планове відключення' : 'Відключення за графіком'} з ${fmtTime(st.current.start)}</div>
+      <div class="countdown">${fmtDuration(st.current.end - now)}</div>
+      <div class="countdown-label">до увімкнення о ${fmtTime(st.current.end)}${tail}</div></div>`;
+  }
+  if (!todayKnown) {
+    return `<div class="status unknown">${badge}<div class="icon">🤷</div><div class="headline">Графіка немає</div>
+      <div class="sub">На сьогодні обленерго ще не опублікувало графік або відключення не застосовуються.</div></div>`;
+  }
+  if (st.next) {
+    const nextDay = kyivParts(st.next.start).date !== today ? ' завтра' : '';
+    return `<div class="status">${badge}<div class="icon">💡</div>
+      <div class="headline">Світло є</div>
+      <div class="sub">Наступне відключення${nextDay} о ${fmtTime(st.next.start)}–${fmtTime(st.next.end)}</div>
+      <div class="countdown">${fmtDuration(st.next.start - now)}</div>
+      <div class="countdown-label">до відключення</div></div>`;
+  }
+  const until = st.knownUntil ? (kyivParts(st.knownUntil - 1).date === today ? 'до кінця дня' : 'до кінця завтрашнього дня') : '';
+  return `<div class="status">${badge}<div class="icon">💡</div><div class="headline">Світло є</div>
+    <div class="sub">За графіком відключень ${until} більше немає.</div></div>`;
+}
+
+function dayCardHtml(place, date, label) {
+  const today = todayKyiv();
+  const day = schedule?.days?.[date];
+  const ranges = dayRanges(schedule, place, date);
+  const hasPlanned = ranges.some((r) => r.kinds.includes('planned'));
+  if (!day && !hasPlanned) {
+    const msg = date === today ? 'Графік на сьогодні ще не опубліковано.' : 'Графік на завтра ще не опубліковано. Зазвичай він з\'являється ввечері.';
+    return `<div class="section-title big">${label}<span style="font-weight:400;color:var(--text-2);font-size:17px"> · ${fmtDateHuman(date)}</span></div>
+      <div class="timeline-card"><div class="empty-note">${msg}</div></div>`;
+  }
+  const nowMin = date === today ? kyivParts().minutes : null;
+  const total = ranges.reduce((n, r) => n + r.to - r.from, 0);
+  const chips = ranges.length
+    ? ranges.map((r) => {
+      const past = nowMin != null && r.to <= nowMin;
+      const planned = r.kinds.includes('planned') && !r.kinds.includes('gpv');
+      return `<span class="range${past ? ' past' : ''}${planned ? ' planned' : ''}">${fmtMinutes(r.from)}–${fmtMinutes(r.to)}</span>`;
+    }).join('')
+    : '<div class="empty-note">Відключень не заплановано 🎉</div>';
+  const note = day?.note ? `<div class="footnote" style="margin:8px 0 0">${esc(day.note)}</div>` : '';
+  return `<div class="section-title big">${label}<span style="font-weight:400;color:var(--text-2);font-size:17px"> · ${fmtDateHuman(date)}</span></div>
+    <div class="timeline-card">
+      <div class="timeline-head"><span class="t">Без світла: ${fmtHours(total)}</span><span class="s">зі світлом ${fmtHours(1440 - total)}</span></div>
+      ${barHtml(ranges, { now: nowMin })}${hoursLabels()}
+      <div class="ranges">${chips}</div>${note}
+    </div>`;
+}
+
+function plannedHtml(place) {
+  const list = plannedFor(schedule, place).filter((p) => p.end > Date.now());
+  if (!list.length) return '';
+  const rows = list.map((p) => `<div class="row"><span class="dot planned"></span><div class="grow">
+      <div class="title">${fmtDateHuman(kyivParts(p.start).date)}, ${fmtTime(p.start)}–${fmtTime(p.end)}</div>
+      <div class="subtitle">${esc(p.kind)} · ремонтні роботи на вашій вулиці</div></div></div>`).join('');
+  return `<div class="section-title">Планові відключення за адресою</div><div class="group">${rows}</div>`;
+}
+
+function renderHome() {
+  const el = $('#view-home');
+  if (!state.places.length) {
+    el.innerHTML = `<div class="hero"><div class="big-icon">💡</div><h1>Є світло?</h1>
+      <p>Графік відключень у Хмельницькому. Додайте свою адресу або чергу, і застосунок покаже, коли буде світло.</p>
+      <button class="btn" id="hero-add">Додати адресу</button>
+      <button class="btn secondary" id="hero-queues">Подивитися всі черги</button></div>`;
+    $('#hero-add').onclick = () => openPlaceSheet();
+    $('#hero-queues').onclick = () => switchTab('queues');
+    return;
+  }
+  const place = activePlace();
+  const today = todayKyiv();
+  const chips = `<div class="chips">${state.places.map((p) => `<button class="chip${p.id === place.id ? ' active' : ''}" data-place="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
+        <button class="chip add" id="chip-add">+ Додати</button></div>`;
+  const multi = place.queues?.length > 1
+    ? `<div class="banner"><div class="b-icon">🔀</div><div><div class="b-title">Будинок має кілька черг: ${place.queues.map(esc).join(', ')}</div>
+       <div class="b-text">Показано чергу ${esc(place.queue)}. Точну чергу для квартири підкаже <a href="${HOE_BOT_URL}" target="_blank" rel="noopener">чат-бот обленерго</a>.</div></div></div>` : '';
+  const err = loadError && schedule ? `<div class="banner warn"><div class="b-icon">⚠️</div><div><div class="b-text">${esc(loadError)}</div></div></div>` : '';
+  const sched = schedule ? `${dayCardHtml(place, today, 'Сьогодні')}${dayCardHtml(place, addDays(today, 1), 'Завтра')}${plannedHtml(place)}` : '';
+  const updated = schedule
+    ? `<div class="updated" style="margin-top:22px"><div class="footnote" style="margin:0 4px">Оновлено о ${fmtTime(schedule.fetchedAt)}${schedule.days?.[today]?.updated ? ` · графік обленерго від ${esc(schedule.days[today].updated)}` : ''}.<br>Це прогноз: обленерго може змінити час. Джерело: <a href="${HOE_GPV_URL}" target="_blank" rel="noopener">hoe.com.ua</a></div>
+       <button class="icon-btn${loading ? ' spin' : ''}" id="refresh" aria-label="Оновити">${refreshIcon}</button></div>` : '';
+
+  const install = state.installDismissed ? '' : installBannerHtml({ dismissible: true });
+  el.innerHTML = `<h1 class="large-title">Є світло?<small>Хмельницький</small></h1>${chips}${err}${statusCardHtml(place)}${multi}${install}${sched}${updated}`;
+  bindInstallBanner(el);
+  el.querySelectorAll('[data-place]').forEach((b) => { b.onclick = () => { state.active = b.dataset.place; save(); render(); }; });
+  $('#chip-add', el).onclick = () => openPlaceSheet();
+  const r = $('#refresh', el);
+  if (r) r.onclick = () => fetchSchedule();
+}
+
+function renderRefreshing() {
+  $('#refresh')?.classList.add('spin');
+}
+
+// ---------- Усі черги ----------
+function renderQueues() {
+  const el = $('#view-queues');
+  const today = todayKyiv();
+  const date = queuesDay === 'today' ? today : addDays(today, 1);
+  const day = schedule?.days?.[date];
+  const mine = new Set(state.places.map((p) => p.queue));
+  let body;
+  if (!schedule) body = `<div class="timeline-card"><div class="empty-note">${esc(loadError || 'Завантаження…')}</div></div>`;
+  else if (!day) body = `<div class="timeline-card"><div class="empty-note">Графік на ${queuesDay === 'today' ? 'сьогодні' : 'завтра'} (${fmtDateHuman(date)}) ще не опубліковано.</div></div>`;
+  else {
+    const nowMin = date === today ? kyivParts().minutes : null;
+    const rows = QUEUES.map((q) => {
+      const ranges = (day.queues[q] || []).map(([from, to]) => ({ from, to, kinds: ['gpv'] }));
+      const total = ranges.reduce((n, r) => n + r.to - r.from, 0);
+      const title = ranges.map((r) => `${fmtMinutes(r.from)}–${fmtMinutes(r.to)}`).join(', ') || 'без відключень';
+      return `<div class="qrow${mine.has(q) ? ' mine' : ''}" title="${title}"><div class="qname">${q}</div>${barHtml(ranges, { now: nowMin, small: true })}<div class="qsum">${fmtHours(total)}</div></div>`;
+    }).join('');
+    body = `<div class="group qtable">${rows}${hoursLabels()}</div>
+      <div class="legend"><span><i style="background:var(--light-off)"></i>немає світла</span><span><i style="background:var(--light-on)"></i>є світло</span><span><i style="background:var(--red);width:2px"></i>зараз</span></div>
+      ${day.note ? `<div class="footnote">${esc(day.note)}</div>` : ''}
+      <div class="section-title">Інтервали</div>
+      <div class="group">${QUEUES.map((q) => {
+        const r = day.queues[q] || [];
+        return `<div class="row"><span class="badge${mine.has(q) ? ' off' : ''}">${q}</span><div class="grow subtitle" style="white-space:normal;font-size:15px;color:var(--text)">${r.map(([a, b]) => `${fmtMinutes(a)}–${fmtMinutes(b)}`).join(', ') || 'без відключень'}</div></div>`;
+      }).join('')}</div>
+      <div class="footnote">Оновлено о ${fmtTime(schedule.fetchedAt)}${day.updated ? ` · графік обленерго від ${esc(day.updated)}` : ''}. Свою чергу можна перевірити на <a href="${HOE_QUEUE_URL}" target="_blank" rel="noopener">сайті обленерго</a>.</div>`;
+  }
+  el.innerHTML = `<h1 class="large-title">Усі черги<small>${fmtDateHuman(date)}</small></h1>
+    <div class="segmented"><button data-day="today" class="${queuesDay === 'today' ? 'active' : ''}">Сьогодні</button><button data-day="tomorrow" class="${queuesDay === 'tomorrow' ? 'active' : ''}">Завтра</button></div>${body}`;
+  el.querySelectorAll('[data-day]').forEach((b) => { b.onclick = () => { queuesDay = b.dataset.day; renderQueues(); }; });
+}
+
+// ---------- Налаштування ----------
+const MINUTE_OPTS = [[0, 'Вимкнено'], [5, 'За 5 хв'], [10, 'За 10 хв'], [15, 'За 15 хв'], [30, 'За 30 хв'], [60, 'За 1 год'], [120, 'За 2 год']];
+const selectHtml = (id, value) => `<select id="${id}">${MINUTE_OPTS.map(([v, l]) => `<option value="${v}"${+value === v ? ' selected' : ''}>${l}</option>`).join('')}</select>`;
+
+function notifBannerHtml() {
+  if (isIOS && !isStandalone()) {
+    return `<div class="banner warn"><div class="b-icon">📲</div><div><div class="b-title">Спершу додайте на початковий екран</div>
+      <div class="b-text">На iPhone сповіщення працюють лише у встановленому застосунку (iOS 16.4+). Натисніть «Поділитися» ${shareIcon} у Safari → «На початковий екран», потім відкрийте «Є світло?» з іконки.</div></div></div>`;
+  }
+  if (!pushSupported()) return `<div class="banner warn"><div class="b-icon">🚫</div><div><div class="b-text">Цей браузер не підтримує push-сповіщення.</div></div></div>`;
+  if (!configured()) return `<div class="banner warn"><div class="b-icon">🛠️</div><div><div class="b-text">Сервер сповіщень ще не налаштовано.</div></div></div>`;
+  if (pushStatus === 'denied' || (window.Notification && Notification.permission === 'denied')) {
+    return `<div class="banner danger"><div class="b-icon">🔕</div><div><div class="b-title">Сповіщення заборонені</div>
+      <div class="b-text">${isIOS ? 'Дозвольте їх у Параметрах iPhone → Сповіщення → «Є світло?».'
+        : isAndroid ? 'Натисніть значок ліворуч від адреси сайту → «Дозволи» → «Сповіщення», або Налаштування Android → Програми → «Є світло?» (чи Chrome) → Сповіщення.'
+          : 'Дозвольте сповіщення для цього сайту в налаштуваннях браузера.'}</div></div></div>`;
+  }
+  return '';
+}
+
+function renderSettings() {
+  const el = $('#view-settings');
+  const n = state.notif;
+  const canPush = pushSupported() && configured() && !(isIOS && !isStandalone());
+  const places = state.places.map((p) => `<button class="row" data-edit="${esc(p.id)}"><span class="badge off">${esc(p.queue)}</span><div class="grow"><div class="title">${esc(p.name)}</div><div class="subtitle">${esc(placeSubtitle(p))}</div></div><span class="chev">›</span></button>`).join('');
+  const dis = !n.enabled;
+  const install = isIOS ? '' : installBannerHtml(); // на iPhone інструкція є в розділі сповіщень
+  el.innerHTML = `<h1 class="large-title">Налаштування</h1>${install}
+    <div class="section-title">Мої адреси</div>
+    <div class="group">${places}<button class="row link" id="add-place"><div class="grow"><div class="title">Додати адресу або чергу</div></div></button></div>
+
+    <div class="section-title">Сповіщення</div>
+    ${notifBannerHtml()}
+    <div class="group" style="${notifBannerHtml() ? 'margin-top:10px' : ''}">
+      <div class="row"><div class="grow"><div class="title">Сповіщення</div><div class="subtitle">${n.enabled ? 'Увімкнено для всіх адрес' : 'Вимкнено'}</div></div>${switchHtml('n-enabled', n.enabled, !canPush)}</div>
+      <div class="row"><div class="grow"><div class="title">Перед відключенням</div></div>${selectHtml('n-off', n.beforeOff)}</div>
+      <div class="row"><div class="grow"><div class="title">Перед увімкненням</div></div>${selectHtml('n-on', n.beforeOn)}</div>
+      <div class="row"><div class="grow"><div class="title">Зміни графіка</div><div class="subtitle">Новий графік на завтра або оновлення</div></div>${switchHtml('n-change', n.onChange)}</div>
+      <div class="row"><div class="grow"><div class="title">Ранкове зведення</div><div class="subtitle">Графік на день одним повідомленням</div></div>${n.digest ? `<input type="time" id="n-digest-time" value="${n.digest}">` : ''}${switchHtml('n-digest', !!n.digest)}</div>
+      <div class="row"><div class="grow"><div class="title">Тихі години</div><div class="subtitle">${n.quiet ? 'Без нагадувань уночі' : 'Не турбувати вночі'}</div></div>${switchHtml('n-quiet', !!n.quiet)}</div>
+      ${n.quiet ? `<div class="row"><div class="grow"><div class="title">З</div></div><input type="time" id="n-quiet-from" value="${n.quiet.from}"></div>
+      <div class="row"><div class="grow"><div class="title">До</div></div><input type="time" id="n-quiet-to" value="${n.quiet.to}"></div>` : ''}
+      <button class="row link" id="n-test" ${dis ? 'disabled style="opacity:.4"' : ''}><div class="grow"><div class="title">Надіслати тестове сповіщення</div></div></button>
+    </div>
+    <div class="footnote">Сервер перевіряє графік кожні 5 хвилин. Під час тихих годин нагадування не надходять, а повідомлення про зміни графіка прийдуть одразу після них. Ранкове зведення приходить завжди.</div>
+
+    <div class="section-title">Про застосунок</div>
+    <div class="group">
+      <a class="row link" href="${HOE_GPV_URL}" target="_blank" rel="noopener"><div class="grow"><div class="title">Графік на сайті обленерго</div></div></a>
+      <a class="row link" href="${HOE_QUEUE_URL}" target="_blank" rel="noopener"><div class="grow"><div class="title">Перевірити чергу на hoe.com.ua</div></div></a>
+      <a class="row link" href="${HOE_BOT_URL}" target="_blank" rel="noopener"><div class="grow"><div class="title">Чат-бот обленерго (черга квартири)</div></div></a>
+    </div>
+    <div class="footnote">Неофіційний застосунок. Дані: АТ «Хмельницькобленерго» (hoe.com.ua). Графік є прогнозом і може змінюватися. Кол-центр: <a href="tel:0800505062">0 800 50 50 62</a>.</div>`;
+
+  bindInstallBanner(el);
+  el.querySelectorAll('[data-edit]').forEach((b) => { b.onclick = () => openPlaceSheet(state.places.find((p) => p.id === b.dataset.edit)); });
+  $('#add-place').onclick = () => openPlaceSheet();
+  $('#n-enabled').onchange = (e) => (e.target.checked ? enablePush() : disablePush());
+  $('#n-off').onchange = (e) => { n.beforeOff = +e.target.value; changedNotif(); };
+  $('#n-on').onchange = (e) => { n.beforeOn = +e.target.value; changedNotif(); };
+  $('#n-change').onchange = (e) => { n.onChange = e.target.checked; changedNotif(); };
+  $('#n-digest').onchange = (e) => { n.digest = e.target.checked ? '07:00' : null; changedNotif(true); };
+  $('#n-quiet').onchange = (e) => { n.quiet = e.target.checked ? { from: '23:00', to: '07:00' } : null; changedNotif(true); };
+  const dt = $('#n-digest-time'); if (dt) dt.onchange = (e) => { if (e.target.value) { n.digest = e.target.value; changedNotif(); } };
+  const qf = $('#n-quiet-from'); if (qf) qf.onchange = (e) => { if (e.target.value) { n.quiet.from = e.target.value; changedNotif(); } };
+  const qt = $('#n-quiet-to'); if (qt) qt.onchange = (e) => { if (e.target.value) { n.quiet.to = e.target.value; changedNotif(); } };
+  $('#n-test').onclick = sendTest;
+}
+
+function changedNotif(rerender = false) {
+  save();
+  if (rerender) renderSettings();
+  syncPushSoon();
+}
+
+// ---------- Push ----------
+function b64ToU8(b64) {
+  const s = atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64.length + 3) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
+function serverSettings() {
+  const { beforeOff, beforeOn, onChange, digest, quiet } = state.notif;
+  return { places: state.places.map(({ id, name, queue, street, house }) => ({ id, name, queue, street, house })), beforeOff, beforeOn, onChange, digest, quiet };
+}
+
+async function postSubscribe(sub) {
+  const res = await fetch(`${API_BASE}/api/subscribe`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ subscription: sub.toJSON(), settings: serverSettings() }),
+  });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+}
+
+async function enablePush() {
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      pushStatus = 'denied';
+      state.notif.enabled = false; save(); renderSettings();
+      return;
+    }
+    const reg = await navigator.serviceWorker.ready;
+    const { publicKey } = await (await fetch(`${API_BASE}/api/vapid`)).json();
+    let sub = await reg.pushManager.getSubscription();
+    try {
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(publicKey) });
+    } catch {
+      await sub?.unsubscribe();
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(publicKey) });
+    }
+    await postSubscribe(sub);
+    state.notif.enabled = true; pushStatus = null; save();
+    toast('Сповіщення увімкнено 🔔');
+  } catch (e) {
+    state.notif.enabled = false; save();
+    toast(`Не вдалося увімкнути: ${e.message || e}`, 4000);
+  }
+  renderSettings();
+}
+
+async function disablePush() {
+  state.notif.enabled = false; save(); renderSettings();
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      await fetch(`${API_BASE}/api/unsubscribe`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => {});
+      await sub.unsubscribe();
+    }
+    toast('Сповіщення вимкнено');
+  } catch { /* ігноруємо */ }
+}
+
+let syncTimer;
+function syncPushSoon() {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncPush, 700);
+}
+
+async function syncPush() {
+  if (!state.notif.enabled || !pushSupported() || !configured()) return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub) { state.notif.enabled = false; save(); render(); return; }
+    await postSubscribe(sub);
+  } catch { /* спробуємо наступного разу */ }
+}
+
+async function sendTest() {
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub) { toast('Спершу увімкніть сповіщення'); return; }
+    await postSubscribe(sub);
+    const res = await fetch(`${API_BASE}/api/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) });
+    toast(res.ok ? 'Надіслано, зачекайте кілька секунд' : 'Не вдалося надіслати');
+  } catch { toast('Не вдалося надіслати'); }
+}
+
+// ---------- Аркуш «Адреса / черга» ----------
+function openPlaceSheet(existing = null) {
+  sheet = {
+    existing,
+    mode: existing ? (existing.street ? 'address' : 'queue') : 'address',
+    street: existing?.street || null,
+    house: existing?.house || null,
+    queues: existing?.queues || (existing ? [existing.queue] : []),
+    queue: existing?.queue || null,
+    name: existing?.name || (state.places.length ? '' : 'Дім'),
+    streetQuery: '',
+    houseQuery: '',
+  };
+  $('#sheet-backdrop').hidden = false;
+  $('#sheet').hidden = false;
+  document.body.style.overflow = 'hidden';
+  renderSheet();
+  if (sheet.mode === 'address') loadAddresses().then(() => renderSheet()).catch(() => toast('Не вдалося завантажити базу адрес'));
+}
+
+function closeSheet() {
+  sheet = null;
+  $('#sheet').hidden = true;
+  $('#sheet-backdrop').hidden = true;
+  document.body.style.overflow = '';
+}
+
+function streetResults(q) {
+  if (!addressIndex) return [];
+  const n = normStreet(q);
+  if (!n) return [];
+  const starts = [], has = [];
+  for (const s of addressIndex) {
+    if (s.core.startsWith(n) || s.norm.startsWith(n)) starts.push(s);
+    else if (s.norm.includes(n)) has.push(s);
+  }
+  return [...starts, ...has].slice(0, 40);
+}
+
+function houseResults(q) {
+  const houses = Object.keys(addresses?.streets?.[sheet.street] || {});
+  const n = normHouse(q);
+  return (n ? houses.filter((h) => normHouse(h).startsWith(n)) : houses).slice(0, 160);
+}
+
+function renderSheet() {
+  if (!sheet) return;
+  const s = sheet;
+  const canSave = !!s.queue;
+  let body = `<div class="segmented"><button data-mode="address" class="${s.mode === 'address' ? 'active' : ''}">За адресою</button><button data-mode="queue" class="${s.mode === 'queue' ? 'active' : ''}">Знаю свою чергу</button></div>`;
+
+  if (s.mode === 'address') {
+    if (!addresses) body += `<div class="empty-note">Завантаження бази адрес…</div>`;
+    else if (!s.street) {
+      body += `<div class="search-wrap"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input class="field" id="street-q" placeholder="Вулиця, напр. Проскурівська" autocomplete="off" value="${esc(s.streetQuery)}"></div>
+        <div class="list-results" id="street-results"></div>
+        <div class="footnote">База адрес м. Хмельницький від обленерго${addresses.sourceDate ? ` (${fmtDateHuman(addresses.sourceDate)})` : ''}. Не знайшли вулицю? Оберіть «Знаю свою чергу».</div>`;
+    } else {
+      body += `<div class="picked"><div><div style="font-size:13px;color:var(--text-2)">Вулиця</div><div>${esc(s.street)}</div></div><button id="change-street">Змінити</button></div>`;
+      if (!s.house) {
+        body += `<div class="search-wrap" style="margin-top:12px"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input class="field" id="house-q" placeholder="Номер будинку" autocomplete="off" inputmode="text" value="${esc(s.houseQuery)}"></div>
+          <div class="house-grid" id="house-results"></div>`;
+      } else {
+        body += `<div class="picked" style="margin-top:10px"><div><div style="font-size:13px;color:var(--text-2)">Будинок</div><div>${esc(s.house)}</div></div><button id="change-house">Змінити</button></div>`;
+        if (s.queues.length > 1) {
+          body += `<div class="section-title">Будинок має кілька приєднань</div>
+            <div class="group">${s.queues.map((q) => `<button class="row" data-q="${q}"><div class="grow"><div class="title">Черга ${q}</div></div>${s.queue === q ? '<span style="color:var(--tint)">✓</span>' : ''}</button>`).join('')}</div>
+            <div class="footnote">Яка черга саме у вашої квартири, підкаже <a href="${HOE_BOT_URL}" target="_blank" rel="noopener">чат-бот обленерго</a>.</div>`;
+        } else {
+          body += `<div class="section-title">Ваша черга</div><div class="group"><div class="row"><div class="grow"><div class="title">Черга ${esc(s.queue)}</div></div><span class="badge off">${esc(s.queue)}</span></div></div>`;
+        }
+      }
+    }
+  } else {
+    body += `<div class="queue-grid">${QUEUES.map((q) => `<button data-q="${q}" class="${s.queue === q ? 'active' : ''}">${q}</button>`).join('')}</div>
+      <div class="footnote">Не знаєте чергу? Перевірте на <a href="${HOE_QUEUE_URL}" target="_blank" rel="noopener">сайті обленерго</a> або в <a href="${HOE_BOT_URL}" target="_blank" rel="noopener">чат-боті</a>.</div>`;
+  }
+
+  body += `<div class="section-title">Назва</div><input class="field" id="place-name" placeholder="Напр. Дім" maxlength="30" value="${esc(s.name)}">
+    <div class="name-chips">${['Дім', 'Робота', 'Батьки', 'Дача'].map((n) => `<button class="chip" data-name="${n}">${n}</button>`).join('')}</div>`;
+  if (s.existing) body += `<div class="group" style="margin-top:28px"><button class="row danger" id="delete-place"><div class="grow"><div class="title">Видалити</div></div></button></div>`;
+
+  $('#sheet').innerHTML = `<div class="sheet-head"><button id="sheet-cancel" style="text-align:left">Скасувати</button>
+      <div class="h-title">${s.existing ? 'Редагувати' : 'Нова адреса'}</div>
+      <button class="right" id="sheet-save" ${canSave ? '' : 'disabled'}>Готово</button></div>
+    <div class="sheet-body">${body}</div>`;
+
+  const root = $('#sheet');
+  $('#sheet-cancel', root).onclick = closeSheet;
+  $('#sheet-save', root).onclick = savePlace;
+  root.querySelectorAll('[data-mode]').forEach((b) => {
+    b.onclick = () => {
+      s.mode = b.dataset.mode;
+      if (s.mode === 'queue') { s.street = null; s.house = null; s.queues = []; }
+      else { s.queue = null; loadAddresses().then(renderSheet); }
+      renderSheet();
+    };
+  });
+  root.querySelectorAll('[data-q]').forEach((b) => { b.onclick = () => { s.queue = b.dataset.q; renderSheet(); }; });
+  root.querySelectorAll('[data-name]').forEach((b) => { b.onclick = () => { s.name = b.dataset.name; $('#place-name').value = s.name; }; });
+  $('#place-name', root).oninput = (e) => { s.name = e.target.value; };
+  const sq = $('#street-q', root);
+  if (sq) {
+    const update = () => {
+      s.streetQuery = sq.value;
+      const res = streetResults(sq.value);
+      $('#street-results').innerHTML = res.length
+        ? `<div class="group">${res.map((r) => `<button class="row" data-street="${esc(r.name)}"><div class="grow"><div class="title">${esc(r.name)}</div><div class="subtitle">${Object.keys(addresses.streets[r.name]).length} буд.</div></div><span class="chev">›</span></button>`).join('')}</div>`
+        : (sq.value.trim().length > 1 ? '<div class="empty-note">Нічого не знайдено</div>' : '');
+      $('#street-results').querySelectorAll('[data-street]').forEach((b) => {
+        b.onclick = () => { s.street = b.dataset.street; s.house = null; s.queue = null; s.houseQuery = ''; renderSheet(); setTimeout(() => $('#house-q')?.focus(), 50); };
+      });
+    };
+    sq.oninput = update;
+    update();
+    if (!s.streetQuery) setTimeout(() => sq.focus(), 300);
+  }
+  const hq = $('#house-q', root);
+  if (hq) {
+    const update = () => {
+      s.houseQuery = hq.value;
+      const res = houseResults(hq.value);
+      $('#house-results').innerHTML = res.map((h) => `<button data-house="${esc(h)}">${esc(h)}</button>`).join('') || '<div class="empty-note">Такого будинку в базі немає</div>';
+      $('#house-results').querySelectorAll('[data-house]').forEach((b) => {
+        b.onclick = () => {
+          s.house = b.dataset.house;
+          s.queues = addresses.streets[s.street][s.house];
+          s.queue = s.queues[0];
+          renderSheet();
+        };
+      });
+    };
+    hq.oninput = update;
+    update();
+  }
+  const cs = $('#change-street', root);
+  if (cs) cs.onclick = () => { s.street = null; s.house = null; s.queue = null; s.queues = []; renderSheet(); };
+  const ch = $('#change-house', root);
+  if (ch) ch.onclick = () => { s.house = null; s.queue = null; s.queues = []; renderSheet(); };
+  const del = $('#delete-place', root);
+  if (del) {
+    del.onclick = () => {
+      if (!confirm(`Видалити «${s.existing.name}»?`)) return;
+      state.places = state.places.filter((p) => p.id !== s.existing.id);
+      if (state.active === s.existing.id) state.active = state.places[0]?.id || null;
+      save(); closeSheet(); render(); syncPushSoon();
+    };
+  }
+}
+
+function savePlace() {
+  const s = sheet;
+  if (!s?.queue) return;
+  const place = {
+    id: s.existing?.id || uid(),
+    name: (s.name || '').trim() || (s.street ? `${s.street.replace(/^\S+\s/, '')}, ${s.house}` : `Черга ${s.queue}`),
+    queue: s.queue,
+    street: s.mode === 'address' ? s.street : null,
+    house: s.mode === 'address' ? s.house : null,
+    queues: s.mode === 'address' ? s.queues : [s.queue],
+  };
+  if (s.existing) state.places = state.places.map((p) => (p.id === place.id ? place : p));
+  else state.places.push(place);
+  state.active = place.id;
+  save();
+  closeSheet();
+  if (tab !== 'settings') switchTab('home'); else render();
+  syncPushSoon();
+  toast(s.existing ? 'Збережено' : `Додано: ${place.name}`);
+}
+
+// ---------- Навігація ----------
+function switchTab(name) {
+  tab = name;
+  document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tab-view').forEach((v) => { v.hidden = v.dataset.tab !== name; });
+  render();
+  window.scrollTo(0, 0);
+}
+
+function render() {
+  if (tab === 'home') renderHome();
+  else if (tab === 'queues') renderQueues();
+  else renderSettings();
+}
+
+document.querySelectorAll('.tab').forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
+$('#sheet-backdrop').onclick = closeSheet;
+
+// Оновлення відліку часу та даних.
+setInterval(() => { if (!sheet && tab !== 'settings' && document.visibilityState === 'visible') render(); }, 30_000);
+setInterval(() => { if (document.visibilityState === 'visible') fetchSchedule({ quiet: true }); }, 5 * 60_000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!schedule || Date.now() - schedule.fetchedAt > 2 * 60_000) fetchSchedule({ quiet: true });
+  else render();
+});
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+render();
+fetchSchedule({ quiet: true });
+syncPush();
