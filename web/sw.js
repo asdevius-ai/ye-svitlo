@@ -1,5 +1,5 @@
 // Service worker «Є світло?»: офлайн-кеш оболонки + push-сповіщення.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE = `ye-svitlo-${VERSION}`;
 const SHELL = [
   './', 'index.html', 'css/app.css', 'js/app.js', 'js/core.js', 'js/config.js',
@@ -7,7 +7,9 @@ const SHELL = [
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  event.waitUntil(caches.open(CACHE)
+    .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
@@ -17,20 +19,30 @@ self.addEventListener('activate', (event) => {
   })());
 });
 
-// Свої файли: спершу кеш, паралельно оновлюємо. Чужі (API) — не чіпаємо.
+// Свої файли: спершу мережа (з перевіркою свіжості, повз HTTP-кеш), кеш — лише офлайн.
+// Велику базу адрес віддаємо з кешу й оновлюємо у фоні. Чужі запити (API) не чіпаємо.
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin) return;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    const cached = await cache.match(req, { ignoreSearch: true });
-    const network = fetch(req).then((res) => {
-      if (res.ok) cache.put(req, res.clone());
+    const fromNetwork = async () => {
+      const res = await fetch(req, { cache: 'no-cache' });
+      if (res.ok) await cache.put(req, res.clone());
       return res;
-    }).catch(() => null);
-    if (cached) { event.waitUntil(network); return cached; }
-    return (await network) || (await cache.match('index.html')) || Response.error();
+    };
+    if (url.pathname.endsWith('/data/addresses.json')) {
+      const cached = await cache.match(req, { ignoreSearch: true });
+      if (cached) { event.waitUntil(fromNetwork().catch(() => {})); return cached; }
+    }
+    try {
+      return await fromNetwork();
+    } catch {
+      return (await cache.match(req, { ignoreSearch: true }))
+        || (req.mode === 'navigate' ? await cache.match('index.html') : null)
+        || Response.error();
+    }
   })());
 });
 
