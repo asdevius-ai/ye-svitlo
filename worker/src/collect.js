@@ -8,7 +8,8 @@ const REM_KHMELNYTSKYI = '21';
 const CITY_PREFIX = 'м. Хмельницький';
 
 async function getText(url, init = {}) {
-  const res = await fetch(url, { ...init, headers: { ...UA, ...(init.headers || {}) } });
+  // Тайм-аут, щоб повільний сайт обленерго не підвішував відповідь застосунку.
+  const res = await fetch(url, { ...init, headers: { ...UA, ...(init.headers || {}) }, signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`HTTP ${res.status} ${url}`);
   return res.text();
 }

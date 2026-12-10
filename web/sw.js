@@ -1,5 +1,5 @@
 // Service worker «Є світло?»: офлайн-кеш оболонки + push-сповіщення.
-const VERSION = 'v5';
+const VERSION = 'v6';
 const CACHE = `ye-svitlo-${VERSION}`;
 const SHELL = [
   './', 'index.html', 'css/app.css', 'js/app.js', 'js/core.js', 'js/config.js',

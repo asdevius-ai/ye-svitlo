@@ -4,6 +4,9 @@ import {
   kyivParts, normHouse, normStreet, plannedFor, statusAt, todayKyiv,
 } from './core.js';
 
+/** Показується в налаштуваннях; змінювати разом з VERSION у sw.js. */
+const APP_VERSION = 'v6';
+
 // ---------- Стан ----------
 const LS = 'ye-svitlo:v1';
 const LS_SCHEDULE = 'ye-svitlo:schedule';
@@ -94,34 +97,52 @@ function visitParams() {
 /** Вміст графіка без службових полів — щоб зрозуміти, чи щось змінилось після оновлення. */
 const scheduleContent = (s) => (s ? JSON.stringify([s.days, s.planned]) : '');
 
-/** manual = користувач натиснув «Оновити»: сервер перечитає обленерго, а ми покажемо результат. */
+const FETCH_TIMEOUT = 15_000;
+let inflight = null; // AbortController поточного запиту
+
+/**
+ * manual = користувач натиснув «Оновити»: сервер перечитає обленерго, а ми покажемо результат.
+ * Ручне натискання завжди скасовує попередній запит: iOS може «заморозити» запит,
+ * якщо застосунок згорнули посеред завантаження, і тоді кнопка крутилася б безкінечно.
+ */
 async function fetchSchedule({ quiet = false, manual = false } = {}) {
   if (!configured()) { loadError = 'Сервер ще не налаштовано (js/config.js).'; render(); return; }
-  if (loading) return;
+  if (loading && !manual) return;
+  inflight?.abort();
+  const ctrl = new AbortController();
+  inflight = ctrl;
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT);
   loading = true;
-  if (!quiet) renderRefreshing();
+  if (!quiet || manual) renderRefreshing();
   const before = scheduleContent(schedule);
   const started = Date.now();
-  let ok = false;
+  let ok = false, reason = '';
   try {
-    const res = await fetch(`${API_BASE}/api/schedule?${visitParams()}${manual ? '&fresh=1' : ''}`, { cache: 'no-store' });
+    const res = await fetch(`${API_BASE}/api/schedule?${visitParams()}${manual ? '&fresh=1' : ''}`, { cache: 'no-store', signal: ctrl.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    schedule = await res.json();
+    const data = await res.json();
+    if (inflight !== ctrl) return; // його замінив новіший запит
+    schedule = data;
     localStorage.setItem(LS_SCHEDULE, JSON.stringify(schedule));
     loadError = null;
     ok = true;
-  } catch {
+  } catch (e) {
+    if (inflight !== ctrl) return;
+    reason = e?.name === 'AbortError' ? 'тайм-аут' : String(e?.message || e);
     loadError = navigator.onLine === false ? 'Немає інтернету — показую збережений графік.' : 'Не вдалося оновити графік. Показую збережений.';
   } finally {
-    // Коротка пауза, щоб обертання кнопки було помітне навіть при швидкій відповіді.
-    if (manual) await new Promise((r) => setTimeout(r, Math.max(0, 700 - (Date.now() - started))));
-    loading = false;
-    render();
+    clearTimeout(timer);
   }
+  // Коротка пауза, щоб обертання кнопки було помітне навіть при швидкій відповіді.
+  if (manual) await new Promise((r) => setTimeout(r, Math.max(0, 700 - (Date.now() - started))));
+  if (inflight !== ctrl) return;
+  inflight = null;
+  loading = false;
+  render();
   if (manual) {
-    if (!ok) toast(loadError);
+    if (!ok) { toast(loadError); reportError(`оновлення графіка: ${reason}`); }
     else if (scheduleContent(schedule) !== before) toast('Графік оновлено ✅');
-    else toast('Змін немає — графік актуальний');
+    else toast(`Змін немає — графік актуальний (${fmtTime(schedule.fetchedAt)})`);
   }
 }
 
@@ -385,7 +406,7 @@ function renderSettings() {
       <a class="row link" href="${HOE_QUEUE_URL}" target="_blank" rel="noopener"><div class="grow"><div class="title">Перевірити чергу на hoe.com.ua</div></div></a>
       <a class="row link" href="${HOE_BOT_URL}" target="_blank" rel="noopener"><div class="grow"><div class="title">Чат-бот обленерго (черга квартири)</div></div></a>
     </div>
-    <div class="footnote">Неофіційний застосунок. Дані: АТ «Хмельницькобленерго» (hoe.com.ua). Графік є прогнозом і може змінюватися. Кол-центр: <a href="tel:0800505062">0 800 50 50 62</a>.</div>`;
+    <div class="footnote">Неофіційний застосунок. Дані: АТ «Хмельницькобленерго» (hoe.com.ua). Графік є прогнозом і може змінюватися. Кол-центр: <a href="tel:0800505062">0 800 50 50 62</a>.<br>Версія ${APP_VERSION}</div>`;
 
   bindInstallBanner(el);
   el.querySelectorAll('[data-edit]').forEach((b) => { b.onclick = () => openPlaceSheet(state.places.find((p) => p.id === b.dataset.edit)); });
