@@ -313,6 +313,10 @@ function renderSettings() {
   const el = $('#view-settings');
   const n = state.notif;
   const canPush = pushSupported() && configured() && !(isIOS && !isStandalone());
+  if (!canPush && !renderSettings.reported && !isIOS) {
+    renderSettings.reported = true;
+    reportError(`push недоступний: sw=${'serviceWorker' in navigator} pm=${'PushManager' in window} notif=${'Notification' in window} cfg=${configured()}`);
+  }
   const places = state.places.map((p) => `<button class="row" data-edit="${esc(p.id)}"><span class="badge off">${esc(p.queue)}</span><div class="grow"><div class="title">${esc(p.name)}</div><div class="subtitle">${esc(placeSubtitle(p))}</div></div><span class="chev">›</span></button>`).join('');
   const dis = !n.enabled;
   const install = isIOS ? '' : installBannerHtml(); // на iPhone інструкція є в розділі сповіщень
@@ -383,29 +387,58 @@ async function postSubscribe(sub) {
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
 }
 
+const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${what}: немає відповіді`)), ms))]);
+
+/** Надсилає текст помилки на сервер, щоб її можна було побачити без скріншотів. */
+function reportError(msg) {
+  if (!configured()) return;
+  fetch(`${API_BASE}/api/client-log`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ msg, ua: navigator.userAgent, standalone: isStandalone(), perm: window.Notification?.permission }),
+  }).catch(() => {});
+}
+
+async function getRegistration() {
+  const existing = await navigator.serviceWorker.getRegistration();
+  if (!existing) await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+  return withTimeout(navigator.serviceWorker.ready, 15000, 'service worker');
+}
+
 async function enablePush() {
+  let stage = 'дозвіл';
   try {
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') {
       pushStatus = 'denied';
       state.notif.enabled = false; save(); renderSettings();
+      reportError(`permission=${perm}`);
       return;
     }
-    const reg = await navigator.serviceWorker.ready;
-    const { publicKey } = await (await fetch(`${API_BASE}/api/vapid`)).json();
+    stage = 'service worker';
+    const reg = await getRegistration();
+    stage = 'ключ сервера';
+    const keyRes = await fetch(`${API_BASE}/api/vapid`);
+    if (!keyRes.ok) throw new Error(`HTTP ${keyRes.status}`);
+    const { publicKey } = await keyRes.json();
+    stage = 'підписка push';
+    const options = { userVisibleOnly: true, applicationServerKey: b64ToU8(publicKey) };
     let sub = await reg.pushManager.getSubscription();
     try {
-      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(publicKey) });
-    } catch {
-      await sub?.unsubscribe();
-      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(publicKey) });
+      if (!sub) sub = await withTimeout(reg.pushManager.subscribe(options), 20000, 'push-сервіс');
+    } catch (first) {
+      if (!sub) throw first;
+      await sub.unsubscribe(); // підписка зі старим ключем
+      sub = await withTimeout(reg.pushManager.subscribe(options), 20000, 'push-сервіс');
     }
+    stage = 'сервер';
     await postSubscribe(sub);
     state.notif.enabled = true; pushStatus = null; save();
     toast('Сповіщення увімкнено 🔔');
   } catch (e) {
     state.notif.enabled = false; save();
-    toast(`Не вдалося увімкнути: ${e.message || e}`, 4000);
+    const msg = `${stage}: ${e?.name && e.name !== 'Error' ? `${e.name} ` : ''}${e?.message || e}`;
+    reportError(msg);
+    toast(`Не вдалося увімкнути (${msg})`, 7000);
   }
   renderSettings();
 }
@@ -413,7 +446,7 @@ async function enablePush() {
 async function disablePush() {
   state.notif.enabled = false; save(); renderSettings();
   try {
-    const reg = await navigator.serviceWorker.ready;
+    const reg = await getRegistration();
     const sub = await reg.pushManager.getSubscription();
     if (sub) {
       await fetch(`${API_BASE}/api/unsubscribe`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => {});
@@ -432,22 +465,29 @@ function syncPushSoon() {
 async function syncPush() {
   if (!state.notif.enabled || !pushSupported() || !configured()) return;
   try {
-    const reg = await navigator.serviceWorker.ready;
+    const reg = await getRegistration();
     const sub = await reg.pushManager.getSubscription();
     if (!sub) { state.notif.enabled = false; save(); render(); return; }
     await postSubscribe(sub);
-  } catch { /* спробуємо наступного разу */ }
+  } catch (e) { reportError(`sync: ${e?.message || e}`); }
 }
 
 async function sendTest() {
   try {
-    const reg = await navigator.serviceWorker.ready;
+    const reg = await getRegistration();
     const sub = await reg.pushManager.getSubscription();
     if (!sub) { toast('Спершу увімкніть сповіщення'); return; }
     await postSubscribe(sub);
     const res = await fetch(`${API_BASE}/api/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) });
-    toast(res.ok ? 'Надіслано, зачекайте кілька секунд' : 'Не вдалося надіслати');
-  } catch { toast('Не вдалося надіслати'); }
+    if (res.ok) { toast('Надіслано, зачекайте кілька секунд'); return; }
+    const body = await res.json().catch(() => ({}));
+    const msg = `test: HTTP ${res.status} ${body.status ?? ''} ${body.reason ?? body.error ?? ''}`.trim();
+    reportError(msg);
+    toast(`Не вдалося надіслати (${msg})`, 7000);
+  } catch (e) {
+    reportError(`test: ${e?.message || e}`);
+    toast(`Не вдалося надіслати (${e?.message || e})`, 7000);
+  }
 }
 
 // ---------- Аркуш «Адреса / черга» ----------

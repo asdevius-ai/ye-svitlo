@@ -210,10 +210,15 @@ async function readJson(req) {
   try { return await req.json(); } catch { return null; }
 }
 
+// Відомі push-сервіси + будь-який інший публічний HTTPS-хост (Samsung, Huawei тощо), але не IP-адреси й не локальні імена.
 function validSubscription(s) {
   try {
     const u = new URL(s?.endpoint);
-    return u.protocol === 'https:' && PUSH_HOSTS.some((re) => re.test(u.hostname))
+    const host = u.hostname;
+    const known = PUSH_HOSTS.some((re) => re.test(host));
+    const publicHost = host.includes('.') && !/^[\d.]+$/.test(host) && !host.includes(':')
+      && !/(^|\.)(localhost|local|internal|lan)$/i.test(host);
+    return u.protocol === 'https:' && (known || publicHost)
       && typeof s.keys?.p256dh === 'string' && typeof s.keys?.auth === 'string';
   } catch { return false; }
 }
@@ -234,7 +239,11 @@ async function handle(req, env, ctx) {
 
   if (url.pathname === '/api/subscribe' && req.method === 'POST') {
     const body = await readJson(req);
-    if (!validSubscription(body?.subscription)) return json({ error: 'Некоректна підписка' }, 400);
+    if (!validSubscription(body?.subscription)) {
+      let host = '?'; try { host = new URL(body?.subscription?.endpoint).hostname; } catch { /* */ }
+      console.log('subscribe rejected', host);
+      return json({ error: `Некоректна підписка (${host})` }, 400);
+    }
     const { endpoint, keys } = body.subscription;
     const settings = cleanSettings(body.settings);
     const id = await sha256hex(endpoint);
@@ -275,6 +284,23 @@ async function handle(req, env, ctx) {
     if (!sub) return json({ error: 'Підписку не знайдено. Увімкніть сповіщення ще раз.' }, 404);
     const r = await sendPush(sub, { title: '✅ Сповіщення працюють', body: 'Так виглядатимуть нагадування про світло.', tag: 'test', url: env.APP_URL }, env);
     return json(r, r.ok ? 200 : 502);
+  }
+
+  // Діагностика: застосунок надсилає текст помилки (без особистих даних), зберігаємо останні 30.
+  if (url.pathname === '/api/client-log' && req.method === 'POST') {
+    const body = await readJson(req);
+    const entry = {
+      at: Date.now(),
+      msg: String(body?.msg ?? '').slice(0, 300),
+      ua: String(body?.ua ?? '').slice(0, 200),
+      standalone: !!body?.standalone,
+      perm: String(body?.perm ?? '').slice(0, 20),
+    };
+    console.log('client error', JSON.stringify(entry));
+    const log = (await getState(env, 'client_log')) || [];
+    log.unshift(entry);
+    await putStateStmt(env, 'client_log', log.slice(0, 30)).run();
+    return json({ ok: true });
   }
 
   if (url.pathname === '/' || url.pathname === '/api/health') {
