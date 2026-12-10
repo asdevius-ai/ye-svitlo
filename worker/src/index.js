@@ -12,7 +12,7 @@ const PUSH_HOSTS = [/\.push\.apple\.com$/, /^fcm\.googleapis\.com$/, /push\.serv
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -35,6 +35,11 @@ function putStateStmt(env, key, value) {
 function sentStmt(env, subId, key, value) {
   return env.DB.prepare('INSERT INTO sent (sub_id, key, value, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(sub_id, key) DO UPDATE SET value = ?3, at = ?4')
     .bind(subId, key, value, Date.now());
+}
+
+function countStmt(env, metric, n = 1, now = Date.now()) {
+  return env.DB.prepare('INSERT INTO daily (date, metric, n) VALUES (?1, ?2, ?3) ON CONFLICT(date, metric) DO UPDATE SET n = n + ?3')
+    .bind(kyivParts(now).date, metric, n);
 }
 
 async function sha256hex(s) {
@@ -176,7 +181,7 @@ async function notifyAll(env, schedule, now = Date.now()) {
   const { results: sentRows } = await env.DB.prepare('SELECT sub_id, key, value FROM sent').all();
   const sentMap = new Map(sentRows.map((r) => [`${r.sub_id}|${r.key}`, r.value]));
   const stmts = [];
-  let sent = 0;
+  let sent = 0, failed = 0;
 
   for (const sub of subs) {
     const settings = cleanSettings(JSON.parse(sub.settings || '{}'));
@@ -187,21 +192,107 @@ async function notifyAll(env, schedule, now = Date.now()) {
         const r = await sendPush(sub, { ...msg, url: env.APP_URL }, env);
         if (r.gone) { gone = true; break; }
         if (r.ok) sent++;
-        else console.log('push failed', r.status, r.reason);
-      } catch (e) { console.log('push error', e.message); }
+        else { failed++; console.log('push failed', r.status, r.reason); }
+      } catch (e) { failed++; console.log('push error', e.message); }
     }
     if (gone) {
       stmts.push(env.DB.prepare('DELETE FROM subs WHERE id = ?').bind(sub.id));
       stmts.push(env.DB.prepare('DELETE FROM sent WHERE sub_id = ?').bind(sub.id));
+      stmts.push(countStmt(env, 'expired', 1, now));
       continue;
     }
     for (const [k, v] of marks) stmts.push(sentStmt(env, sub.id, k, v));
   }
+  if (sent) stmts.push(countStmt(env, 'push_sent', sent, now));
+  if (failed) stmts.push(countStmt(env, 'push_failed', failed, now));
 
-  // Прибирання старих позначок раз на добу.
-  if (kyivParts(now).minutes < 5) stmts.push(env.DB.prepare('DELETE FROM sent WHERE at < ?').bind(now - 4 * 86400_000));
+  // Прибирання старих позначок і відвідувань раз на добу.
+  if (kyivParts(now).minutes < 5) {
+    stmts.push(env.DB.prepare('DELETE FROM sent WHERE at < ?').bind(now - 4 * 86400_000));
+    stmts.push(env.DB.prepare('DELETE FROM visits WHERE date < ?').bind(addDays(kyivParts(now).date, -90)));
+  }
   if (stmts.length) await env.DB.batch(stmts);
   return { subs: subs.length, sent };
+}
+
+// ---------- Статистика (лише агреговані дані) ----------
+
+async function isAdmin(req, env) {
+  const expected = String(env.ADMIN_TOKEN || '').replace(/^﻿/, '').trim();
+  const given = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  if (!expected || !given) return false;
+  return (await sha256hex(expected)) === (await sha256hex(given)); // порівняння хешів однакової довжини
+}
+
+function platformOf(endpoint) {
+  const host = (() => { try { return new URL(endpoint).hostname; } catch { return ''; } })();
+  if (/apple\.com$/.test(host)) return 'iPhone / iPad';
+  if (/googleapis\.com$/.test(host)) return 'Android / Chrome';
+  if (/mozilla\.com$/.test(host)) return 'Firefox';
+  if (/windows\.com$/.test(host)) return 'Windows / Edge';
+  return 'Інше';
+}
+
+async function buildStats(env, now = Date.now()) {
+  const today = kyivParts(now).date;
+  const from = (n) => addDays(today, -(n - 1));
+  const q = (sql, ...args) => env.DB.prepare(sql).bind(...args);
+  const [visitsDaily, act1, act7, act30, plat30, inst30, daily, subsRes, schedule, clientLog] = await Promise.all([
+    q('SELECT date, COUNT(*) AS n FROM visits WHERE date >= ? GROUP BY date', from(30)).all(),
+    q('SELECT COUNT(DISTINCT device) AS n FROM visits WHERE date >= ?', from(1)).first(),
+    q('SELECT COUNT(DISTINCT device) AS n FROM visits WHERE date >= ?', from(7)).first(),
+    q('SELECT COUNT(DISTINCT device) AS n FROM visits WHERE date >= ?', from(30)).first(),
+    q('SELECT platform, COUNT(DISTINCT device) AS n FROM visits WHERE date >= ? GROUP BY platform', from(30)).all(),
+    q('SELECT COUNT(DISTINCT device) AS n FROM visits WHERE date >= ? AND installed = 1', from(30)).first(),
+    q('SELECT date, metric, n FROM daily WHERE date >= ?', from(30)).all(),
+    env.DB.prepare('SELECT endpoint, settings, created FROM subs').all(),
+    getState(env, 'schedule'),
+    getState(env, 'client_log'),
+  ]);
+
+  const subs = subsRes.results;
+  const byPlatform = {}, byQueue = {}, newByDay = {};
+  const usage = { beforeOff: 0, beforeOn: 0, onChange: 0, digest: 0, quiet: 0 };
+  let places = 0, withAddress = 0;
+  for (const s of subs) {
+    const p = platformOf(s.endpoint);
+    byPlatform[p] = (byPlatform[p] || 0) + 1;
+    const st = cleanSettings(JSON.parse(s.settings || '{}'));
+    for (const pl of st.places) {
+      places++;
+      if (pl.street) withAddress++;
+      byQueue[pl.queue] = (byQueue[pl.queue] || 0) + 1;
+    }
+    if (st.beforeOff) usage.beforeOff++;
+    if (st.beforeOn) usage.beforeOn++;
+    if (st.onChange) usage.onChange++;
+    if (st.digest) usage.digest++;
+    if (st.quiet) usage.quiet++;
+    const d = kyivParts(s.created).date;
+    newByDay[d] = (newByDay[d] || 0) + 1;
+  }
+
+  const days = Array.from({ length: 30 }, (_, i) => addDays(today, i - 29)); // від найстарішого до сьогодні
+  const visitsMap = Object.fromEntries(visitsDaily.results.map((r) => [r.date, r.n]));
+  const metric = (m) => Object.fromEntries(daily.results.filter((r) => r.metric === m).map((r) => [r.date, r.n]));
+  const sent = metric('push_sent'), failed = metric('push_failed');
+  return {
+    generatedAt: now,
+    active: { today: act1?.n || 0, week: act7?.n || 0, month: act30?.n || 0, installed30: inst30?.n || 0 },
+    platforms30: Object.fromEntries(plat30.results.map((r) => [r.platform, r.n])),
+    subscribers: { total: subs.length, byPlatform, places, withAddress, byQueue: Object.fromEntries(QUEUES.map((qq) => [qq, byQueue[qq] || 0])), usage },
+    series: days.map((date) => ({
+      date, devices: visitsMap[date] || 0, pushSent: sent[date] || 0, pushFailed: failed[date] || 0, newSubs: newByDay[date] || 0,
+    })),
+    totals30: {
+      pushSent: Object.values(sent).reduce((a, b) => a + b, 0),
+      pushFailed: Object.values(failed).reduce((a, b) => a + b, 0),
+      unsubscribe: Object.values(metric('unsubscribe')).reduce((a, b) => a + b, 0),
+      expired: Object.values(metric('expired')).reduce((a, b) => a + b, 0),
+    },
+    schedule: schedule ? { fetchedAt: schedule.fetchedAt, days: Object.keys(schedule.days || {}), planned: (schedule.planned || []).length, errors: schedule.errors || [] } : null,
+    clientLog: (clientLog || []).slice(0, 20),
+  };
 }
 
 // ---------- HTTP ----------
@@ -228,6 +319,13 @@ async function handle(req, env, ctx) {
   if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
 
   if (url.pathname === '/api/schedule' && req.method === 'GET') {
+    // Анонімний лічильник: випадковий id пристрою з localStorage, платформа, чи встановлено.
+    const device = url.searchParams.get('d');
+    if (device && /^[a-z0-9-]{8,40}$/i.test(device)) {
+      const platform = ['ios', 'android', 'desktop'].includes(url.searchParams.get('p')) ? url.searchParams.get('p') : 'other';
+      ctx.waitUntil(env.DB.prepare('INSERT OR IGNORE INTO visits (date, device, platform, installed) VALUES (?, ?, ?, ?)')
+        .bind(kyivParts().date, device, platform, url.searchParams.get('i') === '1' ? 1 : 0).run().catch(() => {}));
+    }
     let schedule = await getState(env, 'schedule');
     if (!schedule || Date.now() - schedule.fetchedAt > 15 * MIN) {
       ({ schedule } = await refreshSchedule(env));
@@ -256,6 +354,8 @@ async function handle(req, env, ctx) {
         .bind(id, endpoint, keys.p256dh, keys.auth, JSON.stringify(settings), now),
       env.DB.prepare("DELETE FROM sent WHERE sub_id = ? AND key LIKE 'chg:%'").bind(id),
     ];
+    const existed = await env.DB.prepare('SELECT 1 FROM subs WHERE id = ?').bind(id).first();
+    if (!existed) stmts.push(countStmt(env, 'subscribe', 1, now));
     // Запам'ятати поточний стан графіка, щоб не слати «змінено» одразу після підписки.
     for (const p of settings.places) {
       for (const d of [today, addDays(today, 1)]) {
@@ -273,6 +373,7 @@ async function handle(req, env, ctx) {
     await env.DB.batch([
       env.DB.prepare('DELETE FROM subs WHERE id = ?').bind(id),
       env.DB.prepare('DELETE FROM sent WHERE sub_id = ?').bind(id),
+      countStmt(env, 'unsubscribe'),
     ]);
     return json({ ok: true });
   }
@@ -284,6 +385,11 @@ async function handle(req, env, ctx) {
     if (!sub) return json({ error: 'Підписку не знайдено. Увімкніть сповіщення ще раз.' }, 404);
     const r = await sendPush(sub, { title: '✅ Сповіщення працюють', body: 'Так виглядатимуть нагадування про світло.', tag: 'test', url: env.APP_URL }, env);
     return json(r, r.ok ? 200 : 502);
+  }
+
+  if (url.pathname === '/api/admin/stats' && req.method === 'GET') {
+    if (!(await isAdmin(req, env))) return json({ error: 'Невірний пароль' }, 401);
+    return json(await buildStats(env), 200, { 'Cache-Control': 'no-store' });
   }
 
   // Діагностика: застосунок надсилає текст помилки (без особистих даних), зберігаємо останні 30.

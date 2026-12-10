@@ -1,0 +1,47 @@
+/* Сторінка статистики: доповнює app.css */
+#app { padding-bottom: calc(var(--safe-b) + 40px); }
+
+.tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+@media (min-width: 560px) { .tiles { grid-template-columns: repeat(4, 1fr); } }
+.tile { background: var(--card); border-radius: var(--radius); padding: 12px 14px; }
+.tile .k { font-size: 13px; color: var(--text-2); }
+.tile .v { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; letter-spacing: -0.5px; }
+.tile .s { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+
+.chart-card { background: var(--card); border-radius: var(--radius); padding: 14px 14px 10px; }
+.chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 22px; }
+.chart-head .t { font-weight: 600; font-size: 15px; }
+.chart-head .s { font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.vbars { position: relative; height: 140px; display: flex; align-items: flex-end; gap: 2px; border-bottom: 1px solid var(--sep); }
+.vbars .gridline { position: absolute; left: 0; right: 0; border-top: 1px dashed rgba(127,127,127,.22); pointer-events: none; }
+.vbars .gridline span { position: absolute; right: 0; top: -15px; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.vbars .col { flex: 1; height: 100%; display: flex; align-items: flex-end; cursor: default; }
+.vbars .bar-v { width: 100%; background: var(--tint); border-radius: 4px 4px 0 0; min-height: 0; }
+.vbars .col.zero .bar-v { background: transparent; }
+.vbars .col:hover .bar-v, .vbars .col.active .bar-v { filter: brightness(1.15); }
+.vbars .col.today .bar-v { background: var(--tint); }
+.xlabels { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-2); margin-top: 5px; font-variant-numeric: tabular-nums; }
+
+.hbars .hrow { display: grid; grid-template-columns: 44px 1fr 34px; gap: 10px; align-items: center; padding: 5px 0; }
+.hbars .hname { font-weight: 600; font-variant-numeric: tabular-nums; font-size: 15px; }
+.hbars .htrack { height: 14px; border-radius: 4px; background: var(--fill); overflow: hidden; }
+.hbars .hfill { height: 100%; background: var(--tint); border-radius: 0 4px 4px 0; }
+.hbars .hval { text-align: right; font-size: 14px; font-variant-numeric: tabular-nums; color: var(--text-2); }
+
+details.table-view { margin-top: 8px; font-size: 13px; color: var(--text-2); }
+details.table-view summary { cursor: pointer; color: var(--tint); }
+details.table-view table { width: 100%; border-collapse: collapse; margin-top: 6px; font-variant-numeric: tabular-nums; }
+details.table-view td, details.table-view th { padding: 4px 6px; text-align: right; border-bottom: 0.5px solid var(--sep); color: var(--text); font-weight: 400; }
+details.table-view th { color: var(--text-2); }
+details.table-view td:first-child, details.table-view th:first-child { text-align: left; }
+
+.chart-tip {
+  position: fixed; z-index: 40; pointer-events: none; background: rgba(28, 28, 30, 0.94); color: #fff;
+  font-size: 13px; line-height: 1.35; padding: 7px 10px; border-radius: 9px; white-space: nowrap;
+  font-variant-numeric: tabular-nums; box-shadow: 0 4px 14px rgba(0,0,0,.25);
+}
+.log-row .title { font-size: 15px; word-break: break-word; }
+.login { max-width: 360px; margin: 18vh auto 0; text-align: center; }
+.login .field { margin: 18px 0 10px; text-align: center; }
+.err { color: var(--red); font-size: 14px; min-height: 20px; }
+.toolbar { display: flex; gap: 8px; align-items: center; }

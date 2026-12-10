@@ -2,6 +2,7 @@ node_modules/
 .wrangler/
 .dev.vars
 .claude/
+admin-password.txt
 *.log
 .DS_Store
 Thumbs.db

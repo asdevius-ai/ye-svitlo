@@ -83,13 +83,21 @@ function bindInstallBanner(root) {
 }
 
 // ---------- Дані ----------
+
+/** Анонімні параметри для підрахунку відкриттів: випадковий id пристрою, платформа, чи встановлено. */
+function visitParams() {
+  let device = localStorage.getItem('ye-svitlo:device');
+  if (!device) { device = uid().replace(/[^a-z0-9-]/gi, '').slice(0, 32); localStorage.setItem('ye-svitlo:device', device); }
+  const p = isIOS ? 'ios' : isAndroid ? 'android' : 'desktop';
+  return new URLSearchParams({ d: device, p, i: isStandalone() ? '1' : '0' }).toString();
+}
 async function fetchSchedule({ quiet = false } = {}) {
   if (!configured()) { loadError = 'Сервер ще не налаштовано (js/config.js).'; render(); return; }
   if (loading) return;
   loading = true;
   if (!quiet) renderRefreshing();
   try {
-    const res = await fetch(`${API_BASE}/api/schedule`, { cache: 'no-store' });
+    const res = await fetch(`${API_BASE}/api/schedule?${visitParams()}`, { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     schedule = await res.json();
     localStorage.setItem(LS_SCHEDULE, JSON.stringify(schedule));
