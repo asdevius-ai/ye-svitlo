@@ -301,12 +301,29 @@ function notifBannerHtml() {
   if (!pushSupported()) return `<div class="banner warn"><div class="b-icon">🚫</div><div><div class="b-text">Цей браузер не підтримує push-сповіщення.</div></div></div>`;
   if (!configured()) return `<div class="banner warn"><div class="b-icon">🛠️</div><div><div class="b-text">Сервер сповіщень ще не налаштовано.</div></div></div>`;
   if (pushStatus === 'denied' || (window.Notification && Notification.permission === 'denied')) {
-    return `<div class="banner danger"><div class="b-icon">🔕</div><div><div class="b-title">Сповіщення заборонені</div>
-      <div class="b-text">${isIOS ? 'Дозвольте їх у Параметрах iPhone → Сповіщення → «Є світло?».'
-        : isAndroid ? 'Натисніть значок ліворуч від адреси сайту → «Дозволи» → «Сповіщення», або Налаштування Android → Програми → «Є світло?» (чи Chrome) → Сповіщення.'
-          : 'Дозвольте сповіщення для цього сайту в налаштуваннях браузера.'}</div></div></div>`;
+    if (!notifBannerHtml.reported) { notifBannerHtml.reported = true; reportError('permission=denied (банер)'); }
+    return `<div class="banner danger"><div class="b-icon">🔕</div><div><div class="b-title">Сповіщення заблоковано в браузері</div>
+      <div class="b-text">${deniedHelp()}</div></div></div>`;
   }
   return '';
+}
+
+/** Як зняти блокування сповіщень саме в цьому браузері. */
+function deniedHelp() {
+  const host = `<b>${esc(location.host)}</b>`;
+  const ua = navigator.userAgent;
+  const after = ' Потім повністю закрийте «Є світло?» і відкрийте знову.';
+  if (isIOS) return 'Параметри iPhone → Сповіщення → «Є світло?» → Дозволити сповіщення.';
+  if (/SamsungBrowser/i.test(ua)) {
+    return `Відкрийте <b>Samsung Internet</b> → меню ☰ → Налаштування → Сайти та завантаження → Дозволи сайтів → Сповіщення → увімкніть ${host}.${after}`;
+  }
+  if (/Firefox/i.test(ua)) {
+    return `Відкрийте <b>Firefox</b> → ⋮ → Налаштування → Дозволи сайтів → Сповіщення, або відкрийте сайт у Firefox, натисніть 🔒 біля адреси → Дозволи → Сповіщення.${after}`;
+  }
+  if (isAndroid) {
+    return `Відкрийте <b>Chrome</b> → ⋮ → Налаштування → Налаштування сайтів → Сповіщення → у списку «Заблоковано» натисніть ${host} → Дозволити. Також перевірте, що сповіщення дозволені для самого Chrome (Налаштування Android → Програми → Chrome → Сповіщення).${after}`;
+  }
+  return `Натисніть значок 🔒 ліворуч від адреси сайту → Сповіщення → Дозволити.${after}`;
 }
 
 function renderSettings() {
