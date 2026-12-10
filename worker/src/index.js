@@ -187,7 +187,7 @@ async function notifyAll(env, schedule, now = Date.now()) {
         const r = await sendPush(sub, { ...msg, url: env.APP_URL }, env);
         if (r.gone) { gone = true; break; }
         if (r.ok) sent++;
-        else console.log('push failed', r.status);
+        else console.log('push failed', r.status, r.reason);
       } catch (e) { console.log('push error', e.message); }
     }
     if (gone) {

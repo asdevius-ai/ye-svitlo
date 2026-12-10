@@ -39,7 +39,9 @@ async function vapidAuth(endpoint, env) {
   const exp = now + 12 * 3600;
   const header = b64urlEncode(enc.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
   const claims = b64urlEncode(enc.encode(JSON.stringify({ aud, exp, sub: env.VAPID_SUBJECT })));
-  const key = await crypto.subtle.importKey('jwk', JSON.parse(env.VAPID_PRIVATE_JWK), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  // Секрет міг потрапити з BOM/пробілами (наприклад, після передачі через PowerShell) — прибираємо.
+  const jwk = JSON.parse(String(env.VAPID_PRIVATE_JWK).replace(/^﻿/, '').trim());
+  const key = await crypto.subtle.importKey('jwk', jwk,{ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(`${header}.${claims}`));
   const value = `vapid t=${header}.${claims}.${b64urlEncode(sig)}, k=${env.VAPID_PUBLIC_KEY}`;
   jwtCache.set(aud, { exp, header: value });
@@ -84,5 +86,6 @@ export async function sendPush(sub, message, env, { ttl = 3600, urgency = 'high'
     },
     body,
   });
-  return { ok: res.ok, status: res.status, gone: res.status === 404 || res.status === 410 };
+  const reason = res.ok ? undefined : (await res.text().catch(() => '')).slice(0, 300);
+  return { ok: res.ok, status: res.status, gone: res.status === 404 || res.status === 410, reason };
 }
