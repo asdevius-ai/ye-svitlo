@@ -91,22 +91,37 @@ function visitParams() {
   const p = isIOS ? 'ios' : isAndroid ? 'android' : 'desktop';
   return new URLSearchParams({ d: device, p, i: isStandalone() ? '1' : '0' }).toString();
 }
-async function fetchSchedule({ quiet = false } = {}) {
+/** Вміст графіка без службових полів — щоб зрозуміти, чи щось змінилось після оновлення. */
+const scheduleContent = (s) => (s ? JSON.stringify([s.days, s.planned]) : '');
+
+/** manual = користувач натиснув «Оновити»: сервер перечитає обленерго, а ми покажемо результат. */
+async function fetchSchedule({ quiet = false, manual = false } = {}) {
   if (!configured()) { loadError = 'Сервер ще не налаштовано (js/config.js).'; render(); return; }
   if (loading) return;
   loading = true;
   if (!quiet) renderRefreshing();
+  const before = scheduleContent(schedule);
+  const started = Date.now();
+  let ok = false;
   try {
-    const res = await fetch(`${API_BASE}/api/schedule?${visitParams()}`, { cache: 'no-store' });
+    const res = await fetch(`${API_BASE}/api/schedule?${visitParams()}${manual ? '&fresh=1' : ''}`, { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     schedule = await res.json();
     localStorage.setItem(LS_SCHEDULE, JSON.stringify(schedule));
     loadError = null;
+    ok = true;
   } catch {
     loadError = navigator.onLine === false ? 'Немає інтернету — показую збережений графік.' : 'Не вдалося оновити графік. Показую збережений.';
   } finally {
+    // Коротка пауза, щоб обертання кнопки було помітне навіть при швидкій відповіді.
+    if (manual) await new Promise((r) => setTimeout(r, Math.max(0, 700 - (Date.now() - started))));
     loading = false;
     render();
+  }
+  if (manual) {
+    if (!ok) toast(loadError);
+    else if (scheduleContent(schedule) !== before) toast('Графік оновлено ✅');
+    else toast('Змін немає — графік актуальний');
   }
 }
 
@@ -248,7 +263,7 @@ function renderHome() {
   const err = loadError && schedule ? `<div class="banner warn"><div class="b-icon">⚠️</div><div><div class="b-text">${esc(loadError)}</div></div></div>` : '';
   const sched = schedule ? `${dayCardHtml(place, today, 'Сьогодні')}${dayCardHtml(place, addDays(today, 1), 'Завтра')}${plannedHtml(place)}` : '';
   const updated = schedule
-    ? `<div class="updated" style="margin-top:22px"><div class="footnote" style="margin:0 4px">Оновлено о ${fmtTime(schedule.fetchedAt)}${schedule.days?.[today]?.updated ? ` · графік обленерго від ${esc(schedule.days[today].updated)}` : ''}.<br>Це прогноз: обленерго може змінити час. Джерело: <a href="${HOE_GPV_URL}" target="_blank" rel="noopener">hoe.com.ua</a></div>
+    ? `<div class="updated" style="margin-top:22px"><div class="footnote" style="margin:0 4px">Перевірено о ${fmtTime(schedule.fetchedAt)}${schedule.days?.[today]?.updated ? ` · графік обленерго від ${esc(schedule.days[today].updated)}` : ''}.<br>Це прогноз: обленерго може змінити час. Джерело: <a href="${HOE_GPV_URL}" target="_blank" rel="noopener">hoe.com.ua</a></div>
        <button class="icon-btn${loading ? ' spin' : ''}" id="refresh" aria-label="Оновити">${refreshIcon}</button></div>` : '';
 
   const install = state.installDismissed ? '' : installBannerHtml({ dismissible: true });
@@ -257,7 +272,7 @@ function renderHome() {
   el.querySelectorAll('[data-place]').forEach((b) => { b.onclick = () => { state.active = b.dataset.place; save(); render(); }; });
   $('#chip-add', el).onclick = () => openPlaceSheet();
   const r = $('#refresh', el);
-  if (r) r.onclick = () => fetchSchedule();
+  if (r) r.onclick = () => fetchSchedule({ manual: true });
 }
 
 function renderRefreshing() {
@@ -290,7 +305,7 @@ function renderQueues() {
         const r = day.queues[q] || [];
         return `<div class="row"><span class="badge${mine.has(q) ? ' off' : ''}">${q}</span><div class="grow subtitle" style="white-space:normal;font-size:15px;color:var(--text)">${r.map(([a, b]) => `${fmtMinutes(a)}–${fmtMinutes(b)}`).join(', ') || 'без відключень'}</div></div>`;
       }).join('')}</div>
-      <div class="footnote">Оновлено о ${fmtTime(schedule.fetchedAt)}${day.updated ? ` · графік обленерго від ${esc(day.updated)}` : ''}. Свою чергу можна перевірити на <a href="${HOE_QUEUE_URL}" target="_blank" rel="noopener">сайті обленерго</a>.</div>`;
+      <div class="footnote">Перевірено о ${fmtTime(schedule.fetchedAt)}${day.updated ? ` · графік обленерго від ${esc(day.updated)}` : ''}. Свою чергу можна перевірити на <a href="${HOE_QUEUE_URL}" target="_blank" rel="noopener">сайті обленерго</a>.</div>`;
   }
   el.innerHTML = `<h1 class="large-title">Усі черги<small>${fmtDateHuman(date)}</small></h1>
     <div class="segmented"><button data-day="today" class="${queuesDay === 'today' ? 'active' : ''}">Сьогодні</button><button data-day="tomorrow" class="${queuesDay === 'tomorrow' ? 'active' : ''}">Завтра</button></div>${body}`;

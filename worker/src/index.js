@@ -326,11 +326,14 @@ async function handle(req, env, ctx) {
       ctx.waitUntil(env.DB.prepare('INSERT OR IGNORE INTO visits (date, device, platform, installed) VALUES (?, ?, ?, ?)')
         .bind(kyivParts().date, device, platform, url.searchParams.get('i') === '1' ? 1 : 0).run().catch(() => {}));
     }
+    // fresh=1 — користувач натиснув «Оновити»: перечитати обленерго, якщо дані старші за хвилину
+    // (обмеження, щоб часті натискання не навантажували hoe.com.ua).
+    const fresh = url.searchParams.get('fresh') === '1';
     let schedule = await getState(env, 'schedule');
-    if (!schedule || Date.now() - schedule.fetchedAt > 15 * MIN) {
+    if (!schedule || Date.now() - schedule.fetchedAt > (fresh ? MIN : 15 * MIN)) {
       ({ schedule } = await refreshSchedule(env));
     }
-    return json(schedule, 200, { 'Cache-Control': 'public, max-age=60' });
+    return json(schedule, 200, { 'Cache-Control': fresh ? 'no-store' : 'public, max-age=60' });
   }
 
   if (url.pathname === '/api/vapid') return json({ publicKey: env.VAPID_PUBLIC_KEY });
