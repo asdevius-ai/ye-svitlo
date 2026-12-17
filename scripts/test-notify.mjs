@@ -90,6 +90,13 @@ assert.equal(p.updated, '12:00');
   assert.equal(runE(s2, at(E, '17:05'), { ...init, [key]: '1' }).msgs.length, 0);
   assert.equal(runE({ ...s2, emergency: false }, at(E, '17:00'), init).msgs.length, 0);
   assert.equal(runE({ ...s2, quiet: { from: '16:00', to: '18:00' } }, at(E, '17:00'), init).msgs.length, 0);
+  // Зміна графіка під час аварії: текст «Графік змінено» — лише графік, без злитого кінця аварії (22:38).
+  {
+    const sch2 = { ...sch, days: { [E]: { queues: { '2.2': [[360, 600], [960, 1200]] } } } };
+    const r3 = buildMessages({ id: 's2' }, s2, sch2, new Map(Object.entries({ ...init, [key]: '1' }).map(([k, v]) => [`s2|${k}`, v])), at(E, '17:00'));
+    const chg = r3.msgs.find((m) => /змінено/.test(m.title));
+    assert.ok(chg); assert.match(chg.body, /16:00–20:00/); assert.doesNotMatch(chg.body, /22:38/);
+  }
   // «Скоро увімкнуть» не рахується від орієнтовного кінця аварії.
   assert.equal(runE(s2, at(E, '22:30'), { ...init, [key]: '1' }).msgs.length, 0);
 }

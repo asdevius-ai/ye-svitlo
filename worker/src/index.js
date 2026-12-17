@@ -171,7 +171,7 @@ function buildMessages(sub, settings, schedule, sentMap, now) {
       const when = date === today ? 'сьогодні' : 'завтра';
       msgs.push({
         title: isNew ? `📅 Графік на ${when} опубліковано` : `🔄 Графік на ${when} змінено`,
-        body: `${placeLabel(place)}, ${fmtDateHuman(date)}: ${describeRanges(dayRanges(schedule, place, date))}`,
+        body: `${placeLabel(place)}, ${fmtDateHuman(date)}: ${describeRanges(dayRanges(schedule, place, date, { emergency: false }))}`,
         tag: `chg-${place.id}-${date}`,
       });
       marks.push([key, fp]);
@@ -184,7 +184,7 @@ function buildMessages(sub, settings, schedule, sentMap, now) {
     const key = `dig:${today}`;
     if (minutes >= at && minutes < at + 90 && !get(key)) {
       const known = !!schedule.days?.[today];
-      const lines = settings.places.map((p) => `${p.name || 'Місце'} (${p.queue}): ${known ? describeRanges(dayRanges(schedule, p, today)) : 'графік ще не опубліковано'}`);
+      const lines = settings.places.map((p) => `${p.name || 'Місце'} (${p.queue}): ${known ? describeRanges(dayRanges(schedule, p, today, { emergency: false })) : 'графік ще не опубліковано'}`);
       msgs.push({ title: `☀️ Світло на сьогодні, ${fmtDateHuman(today)}`, body: lines.join('\n'), tag: 'digest' });
       marks.push([key, '1']);
     }
