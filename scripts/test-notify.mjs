@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { buildMessages, cleanSettings, mergeSnapshot } from '../worker/src/index.js';
 import { readFileSync } from 'node:fs';
 import { parseGpvHtml, parsePlanned } from '../worker/src/parse.js';
-import { dayFingerprint, emergencyFor, kyivToEpoch, statusAt, inQuietHours } from '../web/js/core.js';
+import { dayFingerprint, emergencyFor, kyivToEpoch, statusAt, inQuietHours, dayRanges, unknownRanges, describeDay } from '../web/js/core.js';
 
 const D = '2026-12-10', T = '2026-12-11';
 const at = (date, hm) => { const [h, m] = hm.split(':').map(Number); return kyivToEpoch(date, h * 60 + m); };
@@ -140,6 +140,56 @@ assert.equal(p.updated, '12:00');
   const other = { ...A, start: at(E, '17:30'), end: at(E, '23:30') };
   r = go({ ...schDone, emergency: [other] }, at(E, '18:05'), { [emKey]: '1', [`em:z1:${other.start}`]: '1' });
   assert.equal(r.msgs.length, 0); assert.ok(r.marks.some(([k]) => k === `emr:z1:${A.start}`));
+}
+
+// 15. Часовий пояс телефона (Польща, на 1 год раніше за Київ)
+{
+  const W = 'Europe/Warsaw';
+  const E = '2026-12-18', P = '2026-12-17';
+  const at = (date, hm) => { const [h, m] = hm.split(':').map(Number); return kyivToEpoch(date, h * 60 + m); };
+  const pl = { id: 'w1', name: 'Дім', queue: '2.2' };
+  const sch = { days: { [P]: { queues: { '2.2': [[360, 600]] } }, [E]: { queues: { '2.2': [[0, 120], [540, 780], [960, 1200], [1380, 1440]] } } }, planned: [], emergency: [] };
+  const go = (settings, now, sent = {}) => buildMessages({ id: 'sw' }, cleanSettings({ places: [pl], ...settings }), sch, new Map(Object.entries(sent).map(([k, v]) => [`sw|${k}`, v])), now);
+  const init = { [`chg:w1:${E}`]: dayFingerprint(sch, pl, E), [`chg:w1:${addD(E)}`]: 'null', [`chg:w1:${P}`]: dayFingerprint(sch, pl, P) };
+  function addD(d) { return new Date(Date.parse(d) + 86400_000).toISOString().slice(0, 10); }
+  // пояс зберігається; некоректний — Київ
+  assert.equal(cleanSettings({ tz: W }).tz, W); assert.equal(cleanSettings({ tz: 'Mars/Olympus' }).tz, 'Europe/Kyiv'); assert.equal(cleanSettings({}).tz, 'Europe/Kyiv');
+  // нагадування: відключення о 09:00 Києва = 08:00 у Польщі
+  let r = go({ beforeOff: 15, tz: W }, at(E, '08:50'), init);
+  assert.equal(r.msgs.length, 1); assert.match(r.msgs[0].body, /о 08:00\. Увімкнуть о 12:00/);
+  // для київського підписника — як і було
+  r = go({ beforeOff: 15 }, at(E, '08:50'), init);
+  assert.match(r.msgs[0].body, /о 09:00\. Увімкнуть о 13:00/);
+  // тихі години 23–07 за польським часом: 00:30 Києва = 23:30 у Польщі — тиша; для Києва 00:30 — теж
+  r = go({ beforeOff: 60, tz: W, quiet: { from: '23:00', to: '07:00' } }, at(E, '08:10'), init); // 07:10 у Польщі — вже не тиша
+  assert.equal(r.msgs.length, 1);
+  r = go({ beforeOff: 60, quiet: { from: '23:00', to: '07:00' } }, at(E, '06:10'), init); // 06:10 Києва — тиша
+  assert.equal(r.msgs.length, 0);
+  r = go({ beforeOff: 60, tz: W, quiet: { from: '23:00', to: '07:00' } }, at(E, '07:10'), init); // 06:10 у Польщі — тиша
+  assert.equal(r.msgs.length, 0);
+  // ранкове зведення о 07:00 за польським часом приходить о 08:00 Києва, із польськими годинами доби
+  r = go({ digest: '07:00', tz: W }, at(E, '07:30'), init);
+  assert.equal(r.msgs.length, 0);
+  r = go({ digest: '07:00', tz: W }, at(E, '08:00'), init);
+  assert.equal(r.msgs.length, 1);
+  assert.match(r.msgs[0].body, /^Дім \(2\.2\): 00:00–01:00, 08:00–12:00, 15:00–19:00, 22:00–23:00 · без світла 10 год \(після 23:00 — ще невідомо\)$/);
+  assert.ok(r.marks.some(([k]) => k === `dig:${E}`));
+  // «Графік змінено» — київська доба, але години польські; ключі chg — київські дати, як і раніше
+  const sch2 = { ...sch, days: { ...sch.days, [E]: { queues: { '2.2': [[0, 180]] } } } };
+  r = buildMessages({ id: 'sw' }, cleanSettings({ places: [pl], onChange: true, tz: W }), sch2, new Map(Object.entries(init).map(([k, v]) => [`sw|${k}`, v])), at(E, '10:00'));
+  assert.equal(r.msgs.length, 1); assert.match(r.msgs[0].title, /Графік на сьогодні змінено/);
+  assert.match(r.msgs[0].body, /18 грудня: 17 грудня 23:00–02:00 · без світла 3 год/);
+  assert.ok(r.marks.some(([k]) => k === `chg:w1:${E}`));
+  // для Києва опис не змінився
+  assert.equal(describeDay(sch2, pl, E), '00:00–03:00 · без світла 3 год');
+  // доба в польському поясі: невідома остання година, відомі вчорашні київські години
+  assert.deepEqual(unknownRanges(sch, E, W), [{ from: 1380, to: 1440 }]);
+  assert.deepEqual(unknownRanges(sch, P, W), []);
+  assert.deepEqual(dayRanges(sch, pl, P, { tz: W }).map((r) => [r.from, r.to]), [[300, 540], [1380, 1440]]);
+  // mergeSnapshot тримає вчорашню київську добу
+  const snap = { days: { [E]: sch.days[E] }, planned: [], emergency: [], errors: [], fetchedAt: at(E, '00:37') };
+  const m = mergeSnapshot(snap, { days: { [P]: sch.days[P], '2026-12-16': { queues: {} } } });
+  assert.deepEqual(Object.keys(m.days).sort(), [P, E]);
 }
 
 console.log('✅ Усі тести пройдено');

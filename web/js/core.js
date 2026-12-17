@@ -4,30 +4,51 @@ export const QUEUES = ['1.1', '1.2', '2.1', '2.2', '3.1', '3.2', '4.1', '4.2', '
 export const MONTHS_GEN = ['січня', 'лютого', 'березня', 'квітня', 'травня', 'червня', 'липня', 'серпня', 'вересня', 'жовтня', 'листопада', 'грудня'];
 const MIN = 60_000;
 
-const dtf = new Intl.DateTimeFormat('en-CA', {
-  timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-});
+// Графік обленерго — за київським часом (доби, ключі days). Показувати ж можна в будь-якому поясі (tz):
+// сайт — у поясі телефона, сповіщення — у поясі підписника.
+const dtfs = new Map();
+function dtfFor(tz) {
+  let f = dtfs.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    dtfs.set(tz, f);
+  }
+  return f;
+}
 
-/** Дата (YYYY-MM-DD) і хвилини від півночі за київським часом. */
-export function kyivParts(ts = Date.now()) {
-  const p = Object.fromEntries(dtf.formatToParts(new Date(ts)).map((x) => [x.type, x.value]));
+/** Чи існує такий часовий пояс (IANA, напр. Europe/Warsaw). */
+export function validTz(tz) {
+  if (typeof tz !== 'string' || !tz || tz.length > 64) return false;
+  try { dtfFor(tz); return true; } catch { return false; }
+}
+
+/** Дата (YYYY-MM-DD) і хвилини від півночі в поясі tz. */
+export function partsIn(ts = Date.now(), tz = TZ) {
+  const p = Object.fromEntries(dtfFor(tz).formatToParts(new Date(ts)).map((x) => [x.type, x.value]));
   const hour = p.hour === '24' ? 0 : +p.hour;
   return { date: `${p.year}-${p.month}-${p.day}`, minutes: hour * 60 + +p.minute };
 }
 
-function offsetMs(ts) {
-  const { date, minutes } = kyivParts(ts);
+/** Дата (YYYY-MM-DD) і хвилини від півночі за київським часом. */
+export const kyivParts = (ts = Date.now()) => partsIn(ts, TZ);
+
+/** Зсув пояса від UTC у мс у момент ts. */
+export function offsetMs(ts, tz = TZ) {
+  const { date, minutes } = partsIn(ts, tz);
   const [y, m, d] = date.split('-').map(Number);
   return Date.UTC(y, m - 1, d) + minutes * MIN - Math.floor(ts / MIN) * MIN;
 }
 
-/** Київська дата + хвилини → мітка часу (мс). */
-export function kyivToEpoch(date, minutes) {
+/** Дата + хвилини в поясі tz → мітка часу (мс). */
+export function zoneToEpoch(date, minutes, tz = TZ) {
   const [y, m, d] = date.split('-').map(Number);
   const guess = Date.UTC(y, m - 1, d) + minutes * MIN;
-  const first = guess - offsetMs(guess);
-  return guess - offsetMs(first);
+  const first = guess - offsetMs(guess, tz);
+  return guess - offsetMs(first, tz);
 }
+
+/** Київська дата + хвилини → мітка часу (мс). */
+export const kyivToEpoch = (date, minutes) => zoneToEpoch(date, minutes, TZ);
 
 export function addDays(date, n) {
   const [y, m, d] = date.split('-').map(Number);
@@ -35,14 +56,15 @@ export function addDays(date, n) {
 }
 
 export const todayKyiv = (ts = Date.now()) => kyivParts(ts).date;
+export const todayIn = (tz = TZ, ts = Date.now()) => partsIn(ts, tz).date;
 
 export function fmtMinutes(min) {
   const h = Math.floor(min / 60), m = min % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
-export function fmtTime(ts) {
-  return fmtMinutes(kyivParts(ts).minutes);
+export function fmtTime(ts, tz = TZ) {
+  return fmtMinutes(partsIn(ts, tz).minutes);
 }
 
 export function fmtDateHuman(date) {
@@ -160,9 +182,31 @@ export function statusAt(schedule, place, now = Date.now()) {
   return { on: !current, current, next, knownUntil, events: ev };
 }
 
-/** Інтервали відключення місця в межах однієї дати (хвилини від півночі). */
+/** Проміжки часу (мс), на які графік відомий: об'єднання київських діб із days. */
+export function knownSpans(schedule) {
+  return mergeRanges(Object.keys(schedule?.days || {}).map((d) => [kyivToEpoch(d, 0), kyivToEpoch(addDays(d, 1), 0)]));
+}
+
+/** Частини доби date (у поясі tz), на які графіка ще немає: [{from, to}] у хвилинах від півночі. */
+export function unknownRanges(schedule, date, tz = TZ) {
+  const a0 = zoneToEpoch(date, 0, tz), b0 = zoneToEpoch(addDays(date, 1), 0, tz);
+  const out = [];
+  let cur = a0;
+  for (const [a, b] of knownSpans(schedule)) {
+    if (b <= cur) continue;
+    if (a >= b0) break;
+    if (a > cur) out.push([cur, a]);
+    cur = Math.max(cur, b);
+    if (cur >= b0) break;
+  }
+  if (cur < b0) out.push([cur, b0]);
+  return out.map(([a, b]) => ({ from: Math.round((a - a0) / MIN), to: Math.round((b - a0) / MIN) }));
+}
+
+/** Інтервали відключення місця в межах однієї дати (хвилини від півночі; opts.tz — пояс доби, за замовчуванням Київ). */
 export function dayRanges(schedule, place, date, opts) {
-  const dayStart = kyivToEpoch(date, 0), dayEnd = kyivToEpoch(addDays(date, 1), 0);
+  const tz = opts?.tz || TZ;
+  const dayStart = zoneToEpoch(date, 0, tz), dayEnd = zoneToEpoch(addDays(date, 1), 0, tz);
   const out = [];
   for (const e of placeOutages(schedule, place, opts)) {
     const a = Math.max(e.start, dayStart), b = Math.min(e.end, dayEnd);
@@ -190,6 +234,25 @@ export function rangeNote(kinds) {
 export function describeRanges(ranges) {
   if (!ranges.length) return 'без відключень';
   const list = ranges.map((r) => `${fmtMinutes(r.from)}–${fmtMinutes(r.to)}${rangeNote(r.kinds)}`).join(', ');
+  const total = ranges.reduce((n, r) => n + r.to - r.from, 0);
+  return `${list} · без світла ${fmtHours(total)}`;
+}
+
+/**
+ * Опис київської доби date для людини в поясі tz: «23:00–01:00, 08:00–12:00 · без світла 6 год».
+ * Час — за tz; якщо інтервал почався в іншу (за tz) дату — з датою.
+ */
+export function describeDay(schedule, place, date, tz = TZ) {
+  const ranges = dayRanges(schedule, place, date, { emergency: false });
+  const dayStart = kyivToEpoch(date, 0), dayEnd = kyivToEpoch(addDays(date, 1), 0);
+  if (offsetMs(dayStart, tz) === offsetMs(dayStart, TZ) && offsetMs(dayEnd - 1, tz) === offsetMs(dayEnd - 1, TZ)) return describeRanges(ranges);
+  if (!ranges.length) return 'без відключень';
+  const at = (ts) => { const m = partsIn(ts, tz).minutes; return m === 0 && ts > dayStart ? '24:00' : fmtMinutes(m); };
+  const list = ranges.map((r) => {
+    const a = dayStart + r.from * MIN, b = dayStart + r.to * MIN;
+    const d = partsIn(a, tz).date;
+    return `${d !== date ? `${fmtDateHuman(d)} ` : ''}${fmtMinutes(partsIn(a, tz).minutes)}–${at(b)}${rangeNote(r.kinds)}`;
+  }).join(', ');
   const total = ranges.reduce((n, r) => n + r.to - r.from, 0);
   return `${list} · без світла ${fmtHours(total)}`;
 }

@@ -1,11 +1,28 @@
 import { API_BASE } from './config.js';
 import {
-  QUEUES, addDays, dayRanges, fmtDateHuman, fmtDuration, fmtHours, fmtMinutes, fmtTime,
-  emergencyDoneFor, emergencyFor, kyivParts, normHouse, normStreet, plannedFor, statusAt, todayKyiv,
+  QUEUES, TZ, addDays, dayRanges, fmtDateHuman, fmtDuration, fmtHours, fmtMinutes, fmtTime,
+  emergencyDoneFor, emergencyFor, knownSpans, kyivParts, normHouse, normStreet, offsetMs, partsIn, plannedFor, statusAt,
+  unknownRanges, validTz, zoneToEpoch,
 } from './core.js';
 
+/**
+ * Пояс телефона: увесь час на екрані — за ним (графік обленерго — за Києвом, переводимо).
+ * localStorage 'ye-svitlo:tz' — ручне перевизначення (для перевірки).
+ */
+const LTZ = (() => {
+  const z = localStorage.getItem('ye-svitlo:tz') || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return validTz(z) ? z : TZ;
+})();
+const lparts = (ts = Date.now()) => partsIn(ts, LTZ);
+const ltoday = (ts = Date.now()) => lparts(ts).date;
+const tm = (ts) => fmtTime(ts, LTZ);
+/** Тривалість доби телефона в хвилинах (23/24/25 — через перехід на літній час). */
+const dayLenMin = (date) => Math.round((zoneToEpoch(addDays(date, 1), 0, LTZ) - zoneToEpoch(date, 0, LTZ)) / 60_000);
+/** На скільки хвилин час телефона відрізняється від київського (додатне — попереду Києва). */
+const tzDiffMin = (ts = Date.now()) => Math.round((offsetMs(ts, LTZ) - offsetMs(ts, TZ)) / 60_000);
+
 /** Показується в налаштуваннях; змінювати разом з VERSION у sw.js. */
-const APP_VERSION = 'v10';
+const APP_VERSION = 'v11';
 
 // ---------- Стан ----------
 const LS = 'ye-svitlo:v1';
@@ -143,7 +160,7 @@ async function fetchSchedule({ quiet = false, manual = false } = {}) {
   if (manual) {
     if (!ok) { toast(loadError); reportError(`оновлення графіка: ${reason}`); }
     else if (scheduleContent(schedule) !== before) toast('Графік оновлено ✅');
-    else toast(`Змін немає — графік актуальний (${fmtTime(schedule.fetchedAt)})`);
+    else toast(`Змін немає — графік актуальний (${tm(schedule.fetchedAt)})`);
   }
 }
 
@@ -161,6 +178,7 @@ async function loadAddresses() {
 // ---------- Дрібні компоненти ----------
 /** Клас інтервалу: аварійне — завжди помітне; планове — якщо не збігається з графіком ГПВ. */
 function rangeClass(kinds = []) {
+  if (kinds.includes('unknown')) return ' unknown';
   if (kinds.includes('emergencyDone')) return ' emergency done';
   if (kinds.includes('emergency')) return ' emergency';
   if (kinds.includes('planned') && !kinds.includes('gpv')) return ' planned';
@@ -169,6 +187,7 @@ function rangeClass(kinds = []) {
 
 /** Підпис інтервалу для підказки при дотику до шкали. */
 function rangeLabel(kinds = []) {
+  if (kinds.includes('unknown')) return 'графік невідомий';
   if (kinds.includes('emergencyDone')) return 'аварія, усунуто';
   if (kinds.includes('emergency')) return 'аварія';
   if (kinds.includes('planned') && !kinds.includes('gpv')) return 'планове відключення';
@@ -220,9 +239,9 @@ function placeSubtitle(p) {
  */
 function statusModel(place, now = Date.now()) {
   if (!schedule) return { kind: 'loading', sig: `loading|${!!loadError}` };
-  const today = todayKyiv(now);
+  const today = ltoday(now);
   const st = statusAt(schedule, place, now);
-  const todayKnown = !!schedule.days?.[today] || plannedFor(schedule, place).length > 0 || emergencyFor(schedule, place).length > 0;
+  const todayKnown = knownSpans(schedule).some(([a, b]) => a <= now && now < b) || plannedFor(schedule, place).length > 0 || emergencyFor(schedule, place).length > 0;
   let m;
   if (st.current) {
     const kinds = st.current.kinds;
@@ -237,9 +256,12 @@ function statusModel(place, now = Date.now()) {
   } else if (st.next) {
     // Світло є з кінця останнього відключення (якщо воно було сьогодні або вчора).
     const ended = st.events.filter((e) => e.end <= now).map((e) => e.end);
-    m = { kind: 'on', from: ended.length ? Math.max(...ended) : null, to: st.next.start, nextEnd: st.next.end, nextDay: kyivParts(st.next.start).date !== today };
+    m = { kind: 'on', from: ended.length ? Math.max(...ended) : null, to: st.next.start, nextEnd: st.next.end, nextDay: lparts(st.next.start).date !== today };
   } else {
-    m = { kind: 'clear', until: st.knownUntil ? (kyivParts(st.knownUntil - 1).date === today ? 'до кінця дня' : 'до кінця завтрашнього дня') : '' };
+    const ku = st.knownUntil ? lparts(st.knownUntil) : null;
+    m = { kind: 'clear', until: !ku ? '' : ku.minutes === 0
+      ? (lparts(st.knownUntil - 1).date === today ? 'до кінця дня' : 'до кінця завтрашнього дня')
+      : `до ${tm(st.knownUntil)}${ku.date === today ? '' : ' завтра'}` };
   }
   m.st = st;
   m.sig = `${m.kind}|${m.from ?? ''}|${m.to ?? ''}|${today}`;
@@ -267,19 +289,19 @@ function statusCardHtml(place) {
   const cd = (label) => `<div class="countdown" data-countdown>${countdownText(m, now)}</div><div class="countdown-label">${label}</div>`;
 
   if (m.kind === 'emergency') {
-    const before = m.gpvFrom ? ` · за графіком з ${fmtTime(m.gpvFrom)}` : '';
-    const label = m.to > now ? `орієнтовно до ${fmtTime(m.to)} — точний час обленерго не повідомляє` : 'орієнтовний час минув, аварію ще не закрито';
+    const before = m.gpvFrom ? ` · за графіком з ${tm(m.gpvFrom)}` : '';
+    const label = m.to > now ? `орієнтовно до ${tm(m.to)} — точний час обленерго не повідомляє` : 'орієнтовний час минув, аварію ще не закрито';
     return `<div class="status emergency">${badge}<div class="icon">⚠️</div>
       <div class="headline">Світла немає</div>
-      <div class="sub">Аварійне відключення з ${fmtTime(m.from)}${before}</div>
-      ${cd(label)}${progressHtml(m, now, `з ${fmtTime(m.from)}`, `≈ ${fmtTime(m.to)}`)}</div>`;
+      <div class="sub">Аварійне відключення з ${tm(m.from)}${before}</div>
+      ${cd(label)}${progressHtml(m, now, `з ${tm(m.from)}`, `≈ ${tm(m.to)}`)}</div>`;
   }
   if (m.kind === 'off') {
     const tail = m.lastKnown ? ' (кінець відомого графіка)' : '';
     return `<div class="status off">${badge}<div class="icon">🕯️</div>
       <div class="headline">Світла немає</div>
-      <div class="sub">${m.planned ? 'Планове відключення' : 'Відключення за графіком'} з ${fmtTime(m.from)}</div>
-      ${cd(`до увімкнення о ${fmtTime(m.to)}${tail}`)}${progressHtml(m, now, `вимкнули о ${fmtTime(m.from)}`, `увімкнуть о ${fmtTime(m.to)}`)}</div>`;
+      <div class="sub">${m.planned ? 'Планове відключення' : 'Відключення за графіком'} з ${tm(m.from)}</div>
+      ${cd(`до увімкнення о ${tm(m.to)}${tail}`)}${progressHtml(m, now, `вимкнули о ${tm(m.from)}`, `увімкнуть о ${tm(m.to)}`)}</div>`;
   }
   if (m.kind === 'unknown') {
     return `<div class="status unknown">${badge}<div class="icon">🤷</div><div class="headline">Графіка немає</div>
@@ -288,8 +310,8 @@ function statusCardHtml(place) {
   if (m.kind === 'on') {
     return `<div class="status on">${badge}<div class="icon bulb">💡</div>
       <div class="headline">Світло є</div>
-      <div class="sub">Наступне відключення${m.nextDay ? ' завтра' : ''} ${m.nextEnd >= m.st.knownUntil ? `з ${fmtTime(m.to)}` : `о ${fmtTime(m.to)}–${fmtTime(m.nextEnd)}`}</div>
-      ${cd('до відключення')}${progressHtml(m, now, `світло з ${fmtTime(m.from)}`, `вимкнуть о ${fmtTime(m.to)}`)}</div>`;
+      <div class="sub">Наступне відключення${m.nextDay ? ' завтра' : ''} ${m.nextEnd >= m.st.knownUntil ? `з ${tm(m.to)}` : `о ${tm(m.to)}–${tm(m.nextEnd)}`}</div>
+      ${cd('до відключення')}${progressHtml(m, now, `світло з ${tm(m.from)}`, `вимкнуть о ${tm(m.to)}`)}</div>`;
   }
   return `<div class="status on">${badge}<div class="icon bulb">💡</div><div class="headline">Світло є</div>
     <div class="sub">За графіком відключень ${m.until} більше немає.</div></div>`;
@@ -300,7 +322,7 @@ function upcomingHtml(place) {
   const m = statusModel(place);
   if (!m.st) return '';
   const now = Date.now();
-  const today = todayKyiv(now);
+  const today = ltoday(now);
   const items = [];
   for (const e of m.st.events) {
     const em = e.kinds.includes('emergency');
@@ -311,16 +333,16 @@ function upcomingHtml(place) {
   items.sort((a, b) => a.t - b.t);
   const cut = m.st.knownUntil && m.st.knownUntil > now && items.length < 4
     ? `<div class="row next-row muted-row"><span class="next-dot wait" aria-hidden="true">…</span>
-      <div class="grow"><div class="subtitle">Після ${fmtTime(m.st.knownUntil)} — чекаємо графік на ${fmtDateHuman(kyivParts(m.st.knownUntil).date)}</div></div></div>`
+      <div class="grow"><div class="subtitle">Після ${tm(m.st.knownUntil)} — чекаємо графік на ${fmtDateHuman(kyivParts(m.st.knownUntil).date)}</div></div></div>`
     : '';
   if (!items.length && !cut) return '';
   const rows = items.slice(0, 4).map((it) => {
-    const day = kyivParts(it.t).date;
+    const day = lparts(it.t).date;
     const when = day === today ? '' : day === addDays(today, 1) ? 'завтра · ' : `${fmtDateHuman(day)} · `;
     const note = it.em ? (it.off ? 'аварія' : 'орієнтовно') : '';
     return `<div class="row next-row"><span class="next-dot ${it.off ? 'off' : 'on'}" aria-hidden="true">${it.off ? '●' : '○'}</span>
       <div class="grow"><div class="title">${it.off ? 'Вимкнуть' : 'Увімкнуть'}</div><div class="subtitle">${when}<span data-rel="${it.t}">${relText(it.t, now)}</span>${note ? ` · ${note}` : ''}</div></div>
-      <span class="next-time">${fmtTime(it.t)}</span></div>`;
+      <span class="next-time">${tm(it.t)}</span></div>`;
   }).join('');
   return `<div class="section-title">Далі</div><div class="group">${rows}${cut}</div>`;
 }
@@ -328,24 +350,32 @@ function upcomingHtml(place) {
 const relText = (t, now = Date.now()) => (t - now < 60_000 ? 'зараз' : `через ${fmtDuration(t - now)}`);
 
 function dayCardHtml(place, date, label) {
-  const today = todayKyiv();
-  const day = schedule?.days?.[date];
+  const today = ltoday();
+  const tz = LTZ;
+  // Доба телефона може захоплювати дві київські доби: беремо примітку тієї, що покриває більшу частину.
+  const day = schedule?.days?.[date] || schedule?.days?.[tzDiffMin() < 0 ? addDays(date, 1) : addDays(date, -1)];
   // Графік і планові — окремо від аварій: аварію малюємо поверх, щоб було видно, де закінчився графік.
-  const ranges = dayRanges(schedule, place, date, { emergency: false });
-  const emRanges = dayRanges({ emergency: schedule?.emergency }, place, date);
+  const ranges = dayRanges(schedule, place, date, { emergency: false, tz });
+  const emRanges = dayRanges({ emergency: schedule?.emergency }, place, date, { tz });
   // Усунуті аварії: від початку до моменту, коли вони зникли зі списку обленерго.
   const done = (schedule?.emergencyDone || []).map((e) => ({ ...e, end: e.resolvedAt }));
-  const doneRanges = dayRanges({ emergency: done }, place, date).map((r) => ({ ...r, kinds: ['emergencyDone'] }));
-  const all = dayRanges({ ...schedule, emergency: [...(schedule?.emergency || []), ...done] }, place, date);
+  const doneRanges = dayRanges({ emergency: done }, place, date, { tz }).map((r) => ({ ...r, kinds: ['emergencyDone'] }));
+  const all = dayRanges({ ...schedule, emergency: [...(schedule?.emergency || []), ...done] }, place, date, { tz });
   const hasExtra = all.some((r) => r.kinds.includes('planned') || r.kinds.includes('emergency'));
-  if (!day && !hasExtra) {
+  const unknown = unknownRanges(schedule, date, tz);
+  const unknownMin = unknown.reduce((n, r) => n + r.to - r.from, 0);
+  if (unknownMin >= dayLenMin(date) && !all.length && !hasExtra) {
     const msg = date === today ? 'Графік на сьогодні ще не опубліковано.' : 'Графік на завтра ще не опубліковано. Зазвичай він з\'являється ввечері.';
     return `<div class="section-title big">${label}<span style="font-weight:400;color:var(--text-2);font-size:17px"> · ${fmtDateHuman(date)}</span></div>
       <div class="timeline-card"><div class="empty-note">${msg}</div></div>`;
   }
-  const nowMin = date === today ? kyivParts().minutes : null;
+  const nowMin = date === today ? lparts().minutes : null;
   const total = all.reduce((n, r) => n + r.to - r.from, 0);
   const extra = [...doneRanges, ...emRanges];
+  // Невідома частина доби (у поясі, відмінному від київського, — зазвичай година на межі діб).
+  const unk = unknown.map((r) => ({ ...r, kinds: ['unknown'] }));
+  const unkTail = unknown.find((r) => r.from > 0);
+  const unkNote = unkTail ? `<div class="footnote" style="margin:8px 0 0">Після ${fmtMinutes(unkTail.from)} — графік обленерго ще не опубліковано.</div>` : '';
   const chips = ranges.length || extra.length
     ? [...ranges, ...extra].map((r) => {
       const past = nowMin != null && r.to <= nowMin;
@@ -356,9 +386,9 @@ function dayCardHtml(place, date, label) {
   const note = day?.note ? `<div class="footnote" style="margin:8px 0 0">${esc(day.note)}</div>` : '';
   return `<div class="section-title big">${label}<span style="font-weight:400;color:var(--text-2);font-size:17px"> · ${fmtDateHuman(date)}</span></div>
     <div class="timeline-card">
-      <div class="timeline-head"><span class="t">Без світла: ${fmtHours(total)}</span><span class="s">зі світлом ${fmtHours(1440 - total)}</span></div>
-      ${barHtml([...ranges, ...extra], { now: nowMin })}${hoursLabels()}
-      <div class="ranges">${chips}</div>${note}
+      <div class="timeline-head"><span class="t">Без світла: ${fmtHours(total)}</span><span class="s">${1440 - total - unknownMin > 0 ? `зі світлом ${fmtHours(1440 - total - unknownMin)}` : `невідомо ${fmtHours(unknownMin)}`}</span></div>
+      ${barHtml([...unk, ...ranges, ...extra], { now: nowMin })}${hoursLabels()}
+      <div class="ranges">${chips}</div>${unkNote}${note}
     </div>`;
 }
 
@@ -371,9 +401,9 @@ function emergencyHtml(place) {
     const done = emergencyDoneFor(schedule, place).filter((e) => now - e.resolvedAt < 12 * 3600_000).sort((a, b) => b.resolvedAt - a.resolvedAt)[0];
     if (!done) return '';
     return `<div class="banner ok"><div class="b-icon">✅</div><div><div class="b-title">Аварію на вашій адресі усунуто</div>
-      <div class="b-text">Аварійне відключення з ${fmtTime(done.start)} закрито близько ${fmtTime(done.resolvedAt)}.</div></div></div>`;
+      <div class="b-text">Аварійне відключення з ${tm(done.start)} закрито близько ${tm(done.resolvedAt)}.</div></div></div>`;
   }
-  const items = list.map((p) => `з ${fmtTime(p.start)}${p.end > now ? `, орієнтовно до ${fmtTime(p.end)}` : ''}`).join('; ');
+  const items = list.map((p) => `з ${tm(p.start)}${p.end > now ? `, орієнтовно до ${tm(p.end)}` : ''}`).join('; ');
   return `<div class="banner danger"><div class="b-icon">⚠️</div><div><div class="b-title">Аварійне відключення на вашій адресі</div>
     <div class="b-text">${items}. Точний час відновлення обленерго не повідомляє; запис зникне, щойно аварію усунуть.</div></div></div>`;
 }
@@ -385,7 +415,7 @@ function plannedHtml(place) {
   const list = plannedFor(schedule, place).filter((p) => p.end > Date.now());
   if (!list.length) return '';
   const rows = list.map((p) => `<div class="row"><span class="dot planned"></span><div class="grow">
-      <div class="title">${fmtDateHuman(kyivParts(p.start).date)}, ${fmtTime(p.start)}–${fmtTime(p.end)}</div>
+      <div class="title">${fmtDateHuman(lparts(p.start).date)}, ${tm(p.start)}–${tm(p.end)}</div>
       <div class="subtitle">${esc(p.kind)} · ремонтні роботи на вашій вулиці</div></div></div>`).join('');
   return `<div class="section-title">Планові відключення за адресою</div><div class="group">${rows}</div>`;
 }
@@ -402,7 +432,7 @@ function renderHome() {
     return;
   }
   const place = activePlace();
-  const today = todayKyiv();
+  const today = ltoday();
   const chips = `<div class="chips">${state.places.map((p) => `<button class="chip${p.id === place.id ? ' active' : ''}" data-place="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
         <button class="chip add" id="chip-add">+ Додати</button></div>`;
   const multi = place.queues?.length > 1
@@ -411,7 +441,7 @@ function renderHome() {
   const err = loadError && schedule ? `<div class="banner warn"><div class="b-icon">⚠️</div><div><div class="b-text">${esc(loadError)}</div></div></div>` : '';
   const sched = schedule ? `${upcomingHtml(place)}${dayCardHtml(place, today, 'Сьогодні')}${dayCardHtml(place, addDays(today, 1), 'Завтра')}${plannedHtml(place)}` : '';
   const updated = schedule
-    ? `<div class="footnote updated-note">Перевірено о ${fmtTime(schedule.fetchedAt)}${schedule.days?.[today]?.updated ? ` · графік обленерго від ${esc(schedule.days[today].updated)}` : ''}.<br>Це прогноз: обленерго може змінити час. Джерело: <a href="${HOE_GPV_URL}" target="_blank" rel="noopener">hoe.com.ua</a></div>` : '';
+    ? `<div class="footnote updated-note">Перевірено о ${tm(schedule.fetchedAt)}${updatedNote(kyivParts().date)}.${tzNote()}<br>Це прогноз: обленерго може змінити час. Джерело: <a href="${HOE_GPV_URL}" target="_blank" rel="noopener">hoe.com.ua</a></div>` : '';
 
   const install = state.installDismissed ? '' : installBannerHtml({ dismissible: true });
   // Кнопка оновлення — у заголовку, під рукою; на головній також працює «потягнути вниз».
@@ -430,6 +460,22 @@ function renderHome() {
   if (r) r.onclick = () => fetchSchedule({ manual: true });
 }
 
+/** «графік обленерго від 12:30» — це київський час публікації. */
+function updatedNote(kyivDate) {
+  const u = schedule?.days?.[kyivDate]?.updated;
+  if (!u) return '';
+  return ` · графік обленерго від ${esc(u)}${tzDiffMin() ? ' за Києвом' : ''}`;
+}
+
+/** Пояснення, якщо телефон не в київському часі. */
+function tzNote() {
+  const d = tzDiffMin();
+  if (!d) return '';
+  const h = Math.abs(d) / 60;
+  const hs = Number.isInteger(h) ? `${h} год` : fmtDuration(Math.abs(d) * 60_000);
+  return `<br>Час — за вашим телефоном (Київ на ${hs} ${d < 0 ? 'попереду' : 'позаду'}).`;
+}
+
 function renderRefreshing() {
   $('#refresh')?.classList.add('spin');
 }
@@ -437,30 +483,36 @@ function renderRefreshing() {
 // ---------- Усі черги ----------
 function renderQueues() {
   const el = $('#view-queues');
-  const today = todayKyiv();
+  const today = ltoday();
   const date = queuesDay === 'today' ? today : addDays(today, 1);
-  const day = schedule?.days?.[date];
   const mine = new Set(state.places.map((p) => p.queue));
+  const unknown = schedule ? unknownRanges(schedule, date, LTZ) : [];
+  const unknownMin = unknown.reduce((n, r) => n + r.to - r.from, 0);
+  const day = schedule?.days?.[date] || schedule?.days?.[tzDiffMin() < 0 ? addDays(date, 1) : addDays(date, -1)];
   let body;
   if (!schedule) body = `<div class="timeline-card"><div class="empty-note">${esc(loadError || 'Завантаження…')}</div></div>`;
-  else if (!day) body = `<div class="timeline-card"><div class="empty-note">Графік на ${queuesDay === 'today' ? 'сьогодні' : 'завтра'} (${fmtDateHuman(date)}) ще не опубліковано.</div></div>`;
+  else if (unknownMin >= dayLenMin(date)) body = `<div class="timeline-card"><div class="empty-note">Графік на ${queuesDay === 'today' ? 'сьогодні' : 'завтра'} (${fmtDateHuman(date)}) ще не опубліковано.</div></div>`;
   else {
-    const nowMin = date === today ? kyivParts().minutes : null;
+    const nowMin = date === today ? lparts().minutes : null;
+    const qRanges = (q) => dayRanges(schedule, { queue: q }, date, { emergency: false, tz: LTZ });
+    const unk = unknown.map((r) => ({ ...r, kinds: ['unknown'] }));
+    const unkTail = unknown.find((r) => r.from > 0);
     const rows = QUEUES.map((q) => {
-      const ranges = (day.queues[q] || []).map(([from, to]) => ({ from, to, kinds: ['gpv'] }));
+      const ranges = qRanges(q);
       const total = ranges.reduce((n, r) => n + r.to - r.from, 0);
       const title = ranges.map((r) => `${fmtMinutes(r.from)}–${fmtMinutes(r.to)}`).join(', ') || 'без відключень';
-      return `<div class="qrow${mine.has(q) ? ' mine' : ''}" title="${title}"><div class="qname">${q}</div>${barHtml(ranges, { now: nowMin, small: true })}<div class="qsum">${fmtHours(total)}</div></div>`;
+      return `<div class="qrow${mine.has(q) ? ' mine' : ''}" title="${title}"><div class="qname">${q}</div>${barHtml([...unk, ...ranges], { now: nowMin, small: true })}<div class="qsum">${fmtHours(total)}</div></div>`;
     }).join('');
     body = `<div class="group qtable">${rows}${hoursLabels()}</div>
-      <div class="legend"><span><i style="background:var(--light-off)"></i>немає світла</span><span><i style="background:var(--light-on)"></i>є світло</span><span><i style="background:var(--red);width:2px"></i>зараз</span></div>
-      ${day.note ? `<div class="footnote">${esc(day.note)}</div>` : ''}
+      <div class="legend"><span><i style="background:var(--light-off)"></i>немає світла</span><span><i style="background:var(--light-on)"></i>є світло</span>${unknown.length ? '<span><i class="unknown-swatch"></i>ще невідомо</span>' : ''}<span><i style="background:var(--red);width:2px"></i>зараз</span></div>
+      ${unkTail ? `<div class="footnote">Після ${fmtMinutes(unkTail.from)} — графік обленерго ще не опубліковано.</div>` : ''}
+      ${day?.note ? `<div class="footnote">${esc(day.note)}</div>` : ''}
       <div class="section-title">Інтервали</div>
       <div class="group">${QUEUES.map((q) => {
-        const r = day.queues[q] || [];
-        return `<div class="row"><span class="badge${mine.has(q) ? ' off' : ''}">${q}</span><div class="grow subtitle" style="white-space:normal;font-size:15px;color:var(--text)">${r.map(([a, b]) => `${fmtMinutes(a)}–${fmtMinutes(b)}`).join(', ') || 'без відключень'}</div></div>`;
+        const r = qRanges(q);
+        return `<div class="row"><span class="badge${mine.has(q) ? ' off' : ''}">${q}</span><div class="grow subtitle" style="white-space:normal;font-size:15px;color:var(--text)">${r.map((x) => `${fmtMinutes(x.from)}–${fmtMinutes(x.to)}`).join(', ') || 'без відключень'}</div></div>`;
       }).join('')}</div>
-      <div class="footnote">Перевірено о ${fmtTime(schedule.fetchedAt)}${day.updated ? ` · графік обленерго від ${esc(day.updated)}` : ''}. Свою чергу можна перевірити на <a href="${HOE_QUEUE_URL}" target="_blank" rel="noopener">сайті обленерго</a>.</div>`;
+      <div class="footnote">Перевірено о ${tm(schedule.fetchedAt)}${updatedNote(kyivParts().date)}.${tzNote()} Свою чергу можна перевірити на <a href="${HOE_QUEUE_URL}" target="_blank" rel="noopener">сайті обленерго</a>.</div>`;
   }
   el.innerHTML = `<h1 class="large-title">Усі черги<small>${fmtDateHuman(date)}</small></h1>
     <div class="segmented" style="--n:2;--i:${queuesDay === 'today' ? 0 : 1}"><button data-day="today" class="${queuesDay === 'today' ? 'active' : ''}">Сьогодні</button><button data-day="tomorrow" class="${queuesDay === 'tomorrow' ? 'active' : ''}">Завтра</button></div>${body}`;
@@ -582,7 +634,7 @@ function b64ToU8(b64) {
 
 function serverSettings() {
   const { beforeOff, beforeOn, onChange, emergency, digest, quiet } = state.notif;
-  return { places: state.places.map(({ id, name, queue, street, house }) => ({ id, name, queue, street, house })), beforeOff, beforeOn, onChange, emergency, digest, quiet };
+  return { places: state.places.map(({ id, name, queue, street, house }) => ({ id, name, queue, street, house })), beforeOff, beforeOn, onChange, emergency, digest, quiet, tz: LTZ };
 }
 
 async function postSubscribe(sub) {
@@ -961,7 +1013,7 @@ function tick() {
     const p = progressOf(m, now); const pf = $('[data-progress]'); if (pf && p != null) pf.style.width = `${p.toFixed(1)}%`;
     document.querySelectorAll('[data-rel]').forEach((e) => { e.textContent = relText(+e.dataset.rel, now); });
   }
-  const mins = kyivParts(now).minutes;
+  const mins = lparts(now).minutes;
   document.querySelectorAll('[data-now]').forEach((e) => { e.style.left = `${mins / 14.4}%`; });
 }
 

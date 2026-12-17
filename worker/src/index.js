@@ -1,7 +1,7 @@
 // «Є світло?» — Cloudflare Worker: збирає графіки з hoe.com.ua, віддає їх PWA і надсилає push.
 import {
-  QUEUES, addDays, dayFingerprint, emergencyDoneFor, emergencyFor, dayRanges, describeRanges, fmtDateHuman, fmtDuration, fmtTime,
-  inQuietHours, kyivParts, placeOutages,
+  QUEUES, addDays, dayFingerprint, emergencyDoneFor, emergencyFor, dayRanges, describeRanges, fmtDateHuman, fmtDuration, fmtTime as fmtTimeTz,
+  inQuietHours, fmtMinutes, kyivParts, placeOutages, TZ, describeDay, partsIn, unknownRanges, validTz, zoneToEpoch,
 } from '../../web/js/core.js';
 import { collectSchedule } from './collect.js';
 import { sendPush } from './push.js';
@@ -53,7 +53,8 @@ async function sha256hex(s) {
 function mergeSnapshot(snap, prev) {
   const today = kyivParts(snap.fetchedAt).date;
   const days = {};
-  for (const [d, v] of Object.entries(prev?.days || {})) if (d >= today) days[d] = v;
+  // Учорашню добу теж тримаємо: у поясах на захід від Києва (Польща) «сьогодні» починається ще в ній.
+  for (const [d, v] of Object.entries(prev?.days || {})) if (d >= addDays(today, -1)) days[d] = v;
   Object.assign(days, snap.days);
   // Якщо джерело не відповіло — лишаємо попередні дані, а не порожній список.
   const failed = (src) => snap.errors.some((e) => e.startsWith(`${src}:`));
@@ -109,6 +110,7 @@ export function cleanSettings(s = {}) {
     emergency: s.emergency !== false, // за замовчуванням увімкнено (і для старих підписок)
     digest: isTime(s.digest) ? s.digest : null,
     quiet: isTime(s.quiet?.from) && isTime(s.quiet?.to) ? { from: s.quiet.from, to: s.quiet.to } : null,
+    tz: validTz(s.tz) ? s.tz : TZ, // пояс телефона: у ньому час у сповіщеннях, тихі години й ранкове зведення
   };
 }
 
@@ -117,8 +119,12 @@ const placeLabel = (p) => `«${p.name || 'Місце'}» (черга ${p.queue})
 // ---------- Сповіщення ----------
 
 function buildMessages(sub, settings, schedule, sentMap, now) {
-  const { date: today, minutes } = kyivParts(now);
+  const tz = settings.tz || TZ;
+  const fmtTime = (ts) => fmtTimeTz(ts, tz);
+  // Доби графіка — київські; час на годиннику підписника — за його поясом.
+  const today = kyivParts(now).date;
   const tomorrow = addDays(today, 1);
+  const { date: localToday, minutes } = partsIn(now, tz);
   const quiet = inQuietHours(settings.quiet, minutes);
   const msgs = [];
   const marks = [];
@@ -194,10 +200,10 @@ function buildMessages(sub, settings, schedule, sentMap, now) {
       if (!settings.onChange) { marks.push([key, fp]); continue; }
       if (quiet) continue; // надішлемо після тихих годин
       const isNew = prev === 'null';
-      const when = date === today ? 'сьогодні' : 'завтра';
+      const when = date === localToday ? 'сьогодні' : date === addDays(localToday, 1) ? 'завтра' : fmtDateHuman(date);
       msgs.push({
         title: isNew ? `📅 Графік на ${when} опубліковано` : `🔄 Графік на ${when} змінено`,
-        body: `${placeLabel(place)}, ${fmtDateHuman(date)}: ${describeRanges(dayRanges(schedule, place, date, { emergency: false }))}`,
+        body: `${placeLabel(place)}, ${fmtDateHuman(date)}: ${describeDay(schedule, place, date, tz)}`,
         tag: `chg-${place.id}-${date}`,
       });
       marks.push([key, fp]);
@@ -207,11 +213,17 @@ function buildMessages(sub, settings, schedule, sentMap, now) {
   if (settings.digest && settings.places.length) {
     const [h, m] = settings.digest.split(':').map(Number);
     const at = h * 60 + m;
-    const key = `dig:${today}`;
+    const key = `dig:${localToday}`;
     if (minutes >= at && minutes < at + 90 && !get(key)) {
-      const known = !!schedule.days?.[today];
-      const lines = settings.places.map((p) => `${p.name || 'Місце'} (${p.queue}): ${known ? describeRanges(dayRanges(schedule, p, today, { emergency: false })) : 'графік ще не опубліковано'}`);
-      msgs.push({ title: `☀️ Світло на сьогодні, ${fmtDateHuman(today)}`, body: lines.join('\n'), tag: 'digest' });
+      // Доба — за поясом підписника; частина без графіка (напр. остання година в Польщі) — окремою приміткою.
+      const unknown = unknownRanges(schedule, localToday, tz);
+      const dayLen = Math.round((zoneToEpoch(addDays(localToday, 1), 0, tz) - zoneToEpoch(localToday, 0, tz)) / MIN);
+      const known = !(unknown.length === 1 && unknown[0].from === 0 && unknown[0].to >= dayLen);
+      const tail = unknown.find((u) => u.to >= dayLen && u.from > 0);
+      const lines = settings.places.map((p) => `${p.name || 'Місце'} (${p.queue}): ${known
+        ? describeRanges(dayRanges(schedule, p, localToday, { emergency: false, tz })) + (tail ? ` (після ${fmtMinutes(tail.from)} — ще невідомо)` : '')
+        : 'графік ще не опубліковано'}`);
+      msgs.push({ title: `☀️ Світло на сьогодні, ${fmtDateHuman(localToday)}`, body: lines.join('\n'), tag: 'digest' });
       marks.push([key, '1']);
     }
   }
