@@ -361,3 +361,5 @@ button.row:active, a.row:active { background: var(--fill); }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 .next-row .subtitle { white-space: normal; }
 @media (prefers-color-scheme: dark) { .bar-tip { background: #48484a; box-shadow: 0 6px 22px rgba(0, 0, 0, .55); } }
+.next-dot.wait { background: var(--fill); color: var(--text-2); font-size: 14px; }
+.muted-row .subtitle { font-size: 15px; }

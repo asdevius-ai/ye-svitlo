@@ -5,7 +5,7 @@ import {
 } from './core.js';
 
 /** Показується в налаштуваннях; змінювати разом з VERSION у sw.js. */
-const APP_VERSION = 'v9';
+const APP_VERSION = 'v10';
 
 // ---------- Стан ----------
 const LS = 'ye-svitlo:v1';
@@ -288,7 +288,7 @@ function statusCardHtml(place) {
   if (m.kind === 'on') {
     return `<div class="status on">${badge}<div class="icon bulb">💡</div>
       <div class="headline">Світло є</div>
-      <div class="sub">Наступне відключення${m.nextDay ? ' завтра' : ''} о ${fmtTime(m.to)}–${fmtTime(m.nextEnd)}</div>
+      <div class="sub">Наступне відключення${m.nextDay ? ' завтра' : ''} ${m.nextEnd >= m.st.knownUntil ? `з ${fmtTime(m.to)}` : `о ${fmtTime(m.to)}–${fmtTime(m.nextEnd)}`}</div>
       ${cd('до відключення')}${progressHtml(m, now, `світло з ${fmtTime(m.from)}`, `вимкнуть о ${fmtTime(m.to)}`)}</div>`;
   }
   return `<div class="status on">${badge}<div class="icon bulb">💡</div><div class="headline">Світло є</div>
@@ -305,19 +305,24 @@ function upcomingHtml(place) {
   for (const e of m.st.events) {
     const em = e.kinds.includes('emergency');
     if (e.start > now) items.push({ t: e.start, off: true, em });
-    if (e.end > now) items.push({ t: e.end, off: false, em, edge: e.end >= m.st.knownUntil && !em });
+    // Кінець відомого графіка — не «увімкнуть»: що буде далі, невідомо, доки не вийде новий графік.
+    if (e.end > now && (em || e.end < m.st.knownUntil)) items.push({ t: e.end, off: false, em });
   }
   items.sort((a, b) => a.t - b.t);
-  if (!items.length) return '';
+  const cut = m.st.knownUntil && m.st.knownUntil > now && items.length < 4
+    ? `<div class="row next-row muted-row"><span class="next-dot wait" aria-hidden="true">…</span>
+      <div class="grow"><div class="subtitle">Після ${fmtTime(m.st.knownUntil)} — чекаємо графік на ${fmtDateHuman(kyivParts(m.st.knownUntil).date)}</div></div></div>`
+    : '';
+  if (!items.length && !cut) return '';
   const rows = items.slice(0, 4).map((it) => {
     const day = kyivParts(it.t).date;
     const when = day === today ? '' : day === addDays(today, 1) ? 'завтра · ' : `${fmtDateHuman(day)} · `;
-    const note = it.em ? (it.off ? 'аварія' : 'орієнтовно') : it.edge ? 'кінець відомого графіка' : '';
+    const note = it.em ? (it.off ? 'аварія' : 'орієнтовно') : '';
     return `<div class="row next-row"><span class="next-dot ${it.off ? 'off' : 'on'}" aria-hidden="true">${it.off ? '●' : '○'}</span>
       <div class="grow"><div class="title">${it.off ? 'Вимкнуть' : 'Увімкнуть'}</div><div class="subtitle">${when}<span data-rel="${it.t}">${relText(it.t, now)}</span>${note ? ` · ${note}` : ''}</div></div>
       <span class="next-time">${fmtTime(it.t)}</span></div>`;
   }).join('');
-  return `<div class="section-title">Далі</div><div class="group">${rows}</div>`;
+  return `<div class="section-title">Далі</div><div class="group">${rows}${cut}</div>`;
 }
 
 const relText = (t, now = Date.now()) => (t - now < 60_000 ? 'зараз' : `через ${fmtDuration(t - now)}`);
