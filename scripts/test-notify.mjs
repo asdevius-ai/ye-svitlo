@@ -1,8 +1,9 @@
 // Тести логіки сповіщень і парсера: node scripts/test-notify.mjs
 import assert from 'node:assert/strict';
-import { buildMessages, cleanSettings } from '../worker/src/index.js';
-import { parseGpvHtml } from '../worker/src/parse.js';
-import { kyivToEpoch, statusAt, inQuietHours } from '../web/js/core.js';
+import { buildMessages, cleanSettings, mergeSnapshot } from '../worker/src/index.js';
+import { readFileSync } from 'node:fs';
+import { parseGpvHtml, parsePlanned } from '../worker/src/parse.js';
+import { dayFingerprint, emergencyFor, kyivToEpoch, statusAt, inQuietHours } from '../web/js/core.js';
 
 const D = '2026-12-10', T = '2026-12-11';
 const at = (date, hm) => { const [h, m] = hm.split(':').map(Number); return kyivToEpoch(date, h * 60 + m); };
@@ -59,5 +60,47 @@ const p = parseGpvHtml(html, D)[D];
 assert.deepEqual(p.queues['1.1'], [[240, 360], [1020, 1140]]);
 assert.deepEqual(p.queues['1.2'], [[840, 1080]]);
 assert.equal(p.updated, '12:00');
+
+// 12. Аварійні відключення: розбір реального списку обленерго (17.12.2026) і зіставлення з адресою.
+{
+  const E = '2026-12-17';
+  const emergency = parsePlanned(readFileSync(new URL('./fixtures/emergency-2026-12-17.html', import.meta.url), 'utf8'))
+    .filter((p) => p.city.startsWith('м. Хмельницький'));
+  assert.equal(emergency.length, 5);
+  const home = { id: 'e1', name: 'Дім', queue: '2.2', street: 'вул. Водопровідна', house: '75' };
+  const other = { id: 'e2', name: 'Інше', queue: '2.2', street: 'вул. Зарічанська', house: '44/1' };
+  const sch = { days: { [E]: { queues: { '2.2': [[360, 600]] } } }, planned: [], emergency };
+  assert.equal(emergencyFor(sch, home).length, 1);
+  assert.equal(emergencyFor(sch, other).length, 0);
+  assert.equal(emergencyFor(sch, { ...home, street: null }).length, 0); // лише черга — без адреси
+  // Статус: аварія 16:38–22:38 → світла немає, і після орієнтовного кінця теж, доки аварія в списку.
+  assert.ok(statusAt(sch, home, at(E, '17:00')).current.kinds.includes('emergency'));
+  assert.ok(statusAt(sch, home, at(E, '23:30')).current?.kinds.includes('emergency'));
+  assert.equal(statusAt(sch, other, at(E, '17:00')).current, null);
+  // Аварія не змінює «відбиток» графіка → немає хибного «Графік змінено».
+  assert.equal(dayFingerprint(sch, home, E), dayFingerprint({ ...sch, emergency: [] }, home, E));
+  // Одне сповіщення про аварію, без повторів; не в тихі години; вимикається налаштуванням.
+  const s2 = cleanSettings({ places: [home], beforeOff: 15, beforeOn: 10, onChange: true });
+  assert.equal(s2.emergency, true);
+  const runE = (settings, now, sent = {}) => buildMessages({ id: 's2' }, settings, sch, new Map(Object.entries(sent).map(([k, v]) => [`s2|${k}`, v])), now);
+  const init = { [`chg:e1:${E}`]: dayFingerprint(sch, home, E), [`chg:e1:2026-12-18`]: 'null' };
+  let r2 = runE(s2, at(E, '17:00'), init);
+  assert.equal(r2.msgs.length, 1); assert.match(r2.msgs[0].title, /Аварійне/); assert.match(r2.msgs[0].body, /з 16:38.*орієнтовно до 22:38/);
+  const key = r2.marks.find(([k]) => k.startsWith('em:'))[0];
+  assert.equal(runE(s2, at(E, '17:05'), { ...init, [key]: '1' }).msgs.length, 0);
+  assert.equal(runE({ ...s2, emergency: false }, at(E, '17:00'), init).msgs.length, 0);
+  assert.equal(runE({ ...s2, quiet: { from: '16:00', to: '18:00' } }, at(E, '17:00'), init).msgs.length, 0);
+  // «Скоро увімкнуть» не рахується від орієнтовного кінця аварії.
+  assert.equal(runE(s2, at(E, '22:30'), { ...init, [key]: '1' }).msgs.length, 0);
+}
+
+// 13. Збій одного джерела (напр. тайм-аут) не стирає його попередні дані, а успіх — оновлює.
+{
+  const prev = { days: {}, planned: [{ id: 'p' }], emergency: [{ id: 'e' }] };
+  const m1 = mergeSnapshot({ days: {}, planned: [], emergency: [], errors: ['emergency: The operation was aborted due to timeout'], fetchedAt: Date.now() }, prev);
+  assert.deepEqual(m1.emergency, prev.emergency); assert.deepEqual(m1.planned, []);
+  const m2 = mergeSnapshot({ days: {}, planned: [], emergency: [], errors: ['planned: HTTP 502'], fetchedAt: Date.now() }, prev);
+  assert.deepEqual(m2.planned, prev.planned); assert.deepEqual(m2.emergency, []);
+}
 
 console.log('✅ Усі тести пройдено');

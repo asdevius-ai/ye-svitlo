@@ -1,16 +1,16 @@
 import { API_BASE } from './config.js';
 import {
   QUEUES, addDays, dayRanges, fmtDateHuman, fmtDuration, fmtHours, fmtMinutes, fmtTime,
-  kyivParts, normHouse, normStreet, plannedFor, statusAt, todayKyiv,
+  emergencyFor, kyivParts, normHouse, normStreet, plannedFor, statusAt, todayKyiv,
 } from './core.js';
 
 /** Показується в налаштуваннях; змінювати разом з VERSION у sw.js. */
-const APP_VERSION = 'v6';
+const APP_VERSION = 'v7';
 
 // ---------- Стан ----------
 const LS = 'ye-svitlo:v1';
 const LS_SCHEDULE = 'ye-svitlo:schedule';
-const DEFAULT_NOTIF = { enabled: false, beforeOff: 15, beforeOn: 0, onChange: true, digest: null, quiet: null };
+const DEFAULT_NOTIF = { enabled: false, beforeOff: 15, beforeOn: 0, onChange: true, emergency: true, digest: null, quiet: null };
 const HOE_QUEUE_URL = 'https://hoe.com.ua/shutdown/queue';
 const HOE_BOT_URL = 'https://hoe.com.ua/post/chat-boti-mesendzher.html';
 const HOE_GPV_URL = 'https://hoe.com.ua/page/pogodinni-vidkljuchennja';
@@ -95,7 +95,7 @@ function visitParams() {
   return new URLSearchParams({ d: device, p, i: isStandalone() ? '1' : '0' }).toString();
 }
 /** Вміст графіка без службових полів — щоб зрозуміти, чи щось змінилось після оновлення. */
-const scheduleContent = (s) => (s ? JSON.stringify([s.days, s.planned]) : '');
+const scheduleContent = (s) => (s ? JSON.stringify([s.days, s.planned, s.emergency]) : '');
 
 const FETCH_TIMEOUT = 15_000;
 let inflight = null; // AbortController поточного запиту
@@ -158,11 +158,17 @@ async function loadAddresses() {
 }
 
 // ---------- Дрібні компоненти ----------
+/** Клас інтервалу: аварійне — завжди помітне; планове — якщо не збігається з графіком ГПВ. */
+function rangeClass(kinds = []) {
+  if (kinds.includes('emergency')) return ' emergency';
+  if (kinds.includes('planned') && !kinds.includes('gpv')) return ' planned';
+  return '';
+}
+
 function barHtml(ranges, { now = null, small = false } = {}) {
   const ticks = [6, 12, 18].map((h) => `<div class="tick" style="left:${(h / 24) * 100}%"></div>`).join('');
   const segs = ranges.map((r) => {
-    const planned = r.kinds?.includes('planned') && !r.kinds?.includes('gpv');
-    return `<div class="seg${planned ? ' planned' : ''}" style="left:${r.from / 14.4}%;width:${(r.to - r.from) / 14.4}%"></div>`;
+    return `<div class="seg${rangeClass(r.kinds)}" style="left:${r.from / 14.4}%;width:${(r.to - r.from) / 14.4}%"></div>`;
   }).join('');
   const nowM = now != null ? `<div class="now" style="left:${now / 14.4}%"></div>` : '';
   return `<div class="bar${small ? ' small' : ''}">${ticks}${segs}${nowM}</div>`;
@@ -197,12 +203,25 @@ function statusCardHtml(place) {
     return `<div class="status unknown"><div class="icon">⏳</div><div class="headline">${loadError ? 'Немає даних' : 'Завантаження…'}</div><div class="sub">${esc(loadError || 'Отримую графік від обленерго')}</div></div>`;
   }
   const st = statusAt(schedule, place, now);
-  const todayKnown = !!schedule.days?.[today] || plannedFor(schedule, place).length > 0;
+  const todayKnown = !!schedule.days?.[today] || plannedFor(schedule, place).length > 0 || emergencyFor(schedule, place).length > 0;
   const badge = `<div class="place">${esc(place.name)} · ${esc(place.queue)}</div>`;
 
   if (st.current) {
     const tail = st.current.end >= st.knownUntil ? ' (кінець відомого графіка)' : '';
-    const planned = st.current.kinds.includes('planned') && !st.current.kinds.includes('gpv');
+    const kinds = st.current.kinds;
+    if (kinds.includes('emergency')) {
+      // У аварій обленерго дає лише орієнтовний час відновлення.
+      const left = st.current.end - now;
+      const em = emergencyFor(schedule, place).filter((p) => p.start <= now).sort((a, b) => a.start - b.start)[0];
+      const since = em ? fmtTime(em.start) : fmtTime(st.current.start);
+      const before = kinds.includes('gpv') && em && st.current.start < em.start ? ` (за графіком — з ${fmtTime(st.current.start)})` : '';
+      return `<div class="status off">${badge}<div class="icon">⚠️</div>
+        <div class="headline">Світла немає</div>
+        <div class="sub">Аварійне відключення з ${since}${before}</div>
+        <div class="countdown">${left > 0 ? fmtDuration(left) : 'невідомо'}</div>
+        <div class="countdown-label">${left > 0 ? `орієнтовно до ${fmtTime(st.current.end)} — точний час обленерго не повідомляє` : 'орієнтовний час минув, аварію ще не закрито'}</div></div>`;
+    }
+    const planned = kinds.includes('planned') && !kinds.includes('gpv');
     return `<div class="status off">${badge}<div class="icon">🕯️</div>
       <div class="headline">Світла немає</div>
       <div class="sub">${planned ? 'Планове відключення' : 'Відключення за графіком'} з ${fmtTime(st.current.start)}</div>
@@ -229,32 +248,48 @@ function statusCardHtml(place) {
 function dayCardHtml(place, date, label) {
   const today = todayKyiv();
   const day = schedule?.days?.[date];
-  const ranges = dayRanges(schedule, place, date);
-  const hasPlanned = ranges.some((r) => r.kinds.includes('planned'));
-  if (!day && !hasPlanned) {
+  // Графік і планові — окремо від аварій: аварію малюємо поверх, щоб було видно, де закінчився графік.
+  const ranges = dayRanges(schedule, place, date, { emergency: false });
+  const emRanges = dayRanges({ emergency: schedule?.emergency }, place, date);
+  const all = dayRanges(schedule, place, date);
+  const hasExtra = all.some((r) => r.kinds.includes('planned') || r.kinds.includes('emergency'));
+  if (!day && !hasExtra) {
     const msg = date === today ? 'Графік на сьогодні ще не опубліковано.' : 'Графік на завтра ще не опубліковано. Зазвичай він з\'являється ввечері.';
     return `<div class="section-title big">${label}<span style="font-weight:400;color:var(--text-2);font-size:17px"> · ${fmtDateHuman(date)}</span></div>
       <div class="timeline-card"><div class="empty-note">${msg}</div></div>`;
   }
   const nowMin = date === today ? kyivParts().minutes : null;
-  const total = ranges.reduce((n, r) => n + r.to - r.from, 0);
-  const chips = ranges.length
-    ? ranges.map((r) => {
+  const total = all.reduce((n, r) => n + r.to - r.from, 0);
+  const chips = ranges.length || emRanges.length
+    ? [...ranges, ...emRanges].map((r) => {
       const past = nowMin != null && r.to <= nowMin;
-      const planned = r.kinds.includes('planned') && !r.kinds.includes('gpv');
-      return `<span class="range${past ? ' past' : ''}${planned ? ' planned' : ''}">${fmtMinutes(r.from)}–${fmtMinutes(r.to)}</span>`;
+      const em = r.kinds.includes('emergency') ? ' ⚠️ аварія' : '';
+      return `<span class="range${past ? ' past' : ''}${rangeClass(r.kinds)}">${fmtMinutes(r.from)}–${fmtMinutes(r.to)}${em}</span>`;
     }).join('')
     : '<div class="empty-note">Відключень не заплановано 🎉</div>';
   const note = day?.note ? `<div class="footnote" style="margin:8px 0 0">${esc(day.note)}</div>` : '';
   return `<div class="section-title big">${label}<span style="font-weight:400;color:var(--text-2);font-size:17px"> · ${fmtDateHuman(date)}</span></div>
     <div class="timeline-card">
       <div class="timeline-head"><span class="t">Без світла: ${fmtHours(total)}</span><span class="s">зі світлом ${fmtHours(1440 - total)}</span></div>
-      ${barHtml(ranges, { now: nowMin })}${hoursLabels()}
+      ${barHtml([...ranges, ...emRanges], { now: nowMin })}${hoursLabels()}
       <div class="ranges">${chips}</div>${note}
     </div>`;
 }
 
+/** Аварії на адресі: обленерго прибирає їх зі списку, щойно світло відновили. */
+function emergencyHtml(place) {
+  const list = emergencyFor(schedule, place);
+  if (!list.length) return '';
+  const now = Date.now();
+  const items = list.map((p) => `з ${fmtTime(p.start)}${p.end > now ? `, орієнтовно до ${fmtTime(p.end)}` : ''}`).join('; ');
+  return `<div class="banner danger"><div class="b-icon">⚠️</div><div><div class="b-title">Аварійне відключення на вашій адресі</div>
+    <div class="b-text">${items}. Точний час відновлення обленерго не повідомляє; запис зникне, щойно аварію усунуть.</div></div></div>`;
+}
+
 function plannedHtml(place) {
+  if (!place.street) {
+    return `<div class="footnote" style="margin-top:14px">Аварійні й планові відключення видно лише для місць з адресою. <a href="#" id="add-address-hint">Додати адресу</a></div>`;
+  }
   const list = plannedFor(schedule, place).filter((p) => p.end > Date.now());
   if (!list.length) return '';
   const rows = list.map((p) => `<div class="row"><span class="dot planned"></span><div class="grow">
@@ -288,10 +323,12 @@ function renderHome() {
        <button class="icon-btn${loading ? ' spin' : ''}" id="refresh" aria-label="Оновити">${refreshIcon}</button></div>` : '';
 
   const install = state.installDismissed ? '' : installBannerHtml({ dismissible: true });
-  el.innerHTML = `<h1 class="large-title">Є світло?<small>Хмельницький</small></h1>${chips}${err}${statusCardHtml(place)}${multi}${install}${sched}${updated}`;
+  el.innerHTML = `<h1 class="large-title">Є світло?<small>Хмельницький</small></h1>${chips}${err}${statusCardHtml(place)}${emergencyHtml(place)}${multi}${install}${sched}${updated}`;
   bindInstallBanner(el);
   el.querySelectorAll('[data-place]').forEach((b) => { b.onclick = () => { state.active = b.dataset.place; save(); render(); }; });
   $('#chip-add', el).onclick = () => openPlaceSheet();
+  const hint = $('#add-address-hint', el);
+  if (hint) hint.onclick = (e) => { e.preventDefault(); openPlaceSheet(place); };
   const r = $('#refresh', el);
   if (r) r.onclick = () => fetchSchedule({ manual: true });
 }
@@ -391,6 +428,7 @@ function renderSettings() {
       <div class="row"><div class="grow"><div class="title">Сповіщення</div><div class="subtitle">${n.enabled ? 'Увімкнено для всіх адрес' : 'Вимкнено'}</div></div>${switchHtml('n-enabled', n.enabled, !canPush)}</div>
       <div class="row"><div class="grow"><div class="title">Перед відключенням</div></div>${selectHtml('n-off', n.beforeOff)}</div>
       <div class="row"><div class="grow"><div class="title">Перед увімкненням</div></div>${selectHtml('n-on', n.beforeOn)}</div>
+      <div class="row"><div class="grow"><div class="title">Аварійні відключення</div><div class="subtitle">Аварія на вашій адресі (для місць з адресою)</div></div>${switchHtml('n-emergency', n.emergency)}</div>
       <div class="row"><div class="grow"><div class="title">Зміни графіка</div><div class="subtitle">Новий графік на завтра або оновлення</div></div>${switchHtml('n-change', n.onChange)}</div>
       <div class="row"><div class="grow"><div class="title">Ранкове зведення</div><div class="subtitle">Графік на день одним повідомленням</div></div>${n.digest ? `<input type="time" id="n-digest-time" value="${n.digest}">` : ''}${switchHtml('n-digest', !!n.digest)}</div>
       <div class="row"><div class="grow"><div class="title">Тихі години</div><div class="subtitle">${n.quiet ? 'Без нагадувань уночі' : 'Не турбувати вночі'}</div></div>${switchHtml('n-quiet', !!n.quiet)}</div>
@@ -415,6 +453,7 @@ function renderSettings() {
   $('#n-off').onchange = (e) => { n.beforeOff = +e.target.value; changedNotif(); };
   $('#n-on').onchange = (e) => { n.beforeOn = +e.target.value; changedNotif(); };
   $('#n-change').onchange = (e) => { n.onChange = e.target.checked; changedNotif(); };
+  $('#n-emergency').onchange = (e) => { n.emergency = e.target.checked; changedNotif(); };
   $('#n-digest').onchange = (e) => { n.digest = e.target.checked ? '07:00' : null; changedNotif(true); };
   $('#n-quiet').onchange = (e) => { n.quiet = e.target.checked ? { from: '23:00', to: '07:00' } : null; changedNotif(true); };
   const dt = $('#n-digest-time'); if (dt) dt.onchange = (e) => { if (e.target.value) { n.digest = e.target.value; changedNotif(); } };
@@ -436,8 +475,8 @@ function b64ToU8(b64) {
 }
 
 function serverSettings() {
-  const { beforeOff, beforeOn, onChange, digest, quiet } = state.notif;
-  return { places: state.places.map(({ id, name, queue, street, house }) => ({ id, name, queue, street, house })), beforeOff, beforeOn, onChange, digest, quiet };
+  const { beforeOff, beforeOn, onChange, emergency, digest, quiet } = state.notif;
+  return { places: state.places.map(({ id, name, queue, street, house }) => ({ id, name, queue, street, house })), beforeOff, beforeOn, onChange, emergency, digest, quiet };
 }
 
 async function postSubscribe(sub) {

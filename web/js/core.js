@@ -90,21 +90,28 @@ export function normHouse(h) {
   return (h || '').toUpperCase().replace(/\s+/g, '').replace(/[ABCEHIKMOPTX]/g, (c) => LAT2CYR[c]);
 }
 
-/** Планові відключення, що стосуються адреси місця. */
-export function plannedFor(schedule, place) {
+/** Події зі списку обленерго (планові чи аварійні), що стосуються адреси місця. */
+function eventsAt(list, place) {
   if (!place?.street || !place?.house) return [];
   const st = normStreet(place.street), h = normHouse(place.house);
-  return (schedule?.planned || []).filter((p) =>
+  return (list || []).filter((p) =>
     p.streets.some((s) => normStreet(s.street) === st && s.houses.some((x) => normHouse(x) === h)));
 }
+
+/** Планові відключення, що стосуються адреси місця. */
+export const plannedFor = (schedule, place) => eventsAt(schedule?.planned, place);
+
+/** Аварійні відключення на адресі місця. Кінець — лише орієнтовний (обленерго ставить «+6 год»). */
+export const emergencyFor = (schedule, place) => eventsAt(schedule?.emergency, place);
 
 // ---------- Події відключень ----------
 
 /**
- * Усі відомі відключення для місця: ГПВ його черги + планові за адресою.
+ * Усі відомі відключення для місця: ГПВ його черги + планові та аварійні за адресою.
  * Повертає відсортований список {start, end, kinds:Set-like array}, суміжні — об'єднані (і через північ).
+ * emergency: false — без аварійних (для нагадувань і «графік змінено»: у аварій немає точного часу).
  */
-export function placeOutages(schedule, place) {
+export function placeOutages(schedule, place, { emergency = true } = {}) {
   const items = [];
   for (const [date, day] of Object.entries(schedule?.days || {})) {
     for (const [a, b] of day.queues?.[place.queue] || []) {
@@ -113,6 +120,9 @@ export function placeOutages(schedule, place) {
   }
   for (const p of plannedFor(schedule, place)) {
     items.push({ start: p.start, end: p.end, kinds: ['planned'] });
+  }
+  if (emergency) {
+    for (const p of emergencyFor(schedule, place)) items.push({ start: p.start, end: p.end, kinds: ['emergency'] });
   }
   items.sort((a, b) => a.start - b.start);
   const out = [];
@@ -136,17 +146,22 @@ export function lastKnownEnd(schedule) {
 /** Поточний стан: світло є/немає, поточне/наступне відключення. */
 export function statusAt(schedule, place, now = Date.now()) {
   const ev = placeOutages(schedule, place);
-  const current = ev.find((e) => e.start <= now && now < e.end) || null;
+  let current = ev.find((e) => e.start <= now && now < e.end) || null;
+  // Аварія, що досі в списку обленерго, триває навіть після орієнтовного часу відновлення.
+  if (!current) {
+    const overdue = emergencyFor(schedule, place).find((p) => p.start <= now && p.end <= now);
+    if (overdue) current = { start: overdue.start, end: overdue.end, kinds: ['emergency'] };
+  }
   const next = ev.find((e) => e.start > now) || null;
   const knownUntil = lastKnownEnd(schedule);
   return { on: !current, current, next, knownUntil, events: ev };
 }
 
 /** Інтервали відключення місця в межах однієї дати (хвилини від півночі). */
-export function dayRanges(schedule, place, date) {
+export function dayRanges(schedule, place, date, opts) {
   const dayStart = kyivToEpoch(date, 0), dayEnd = kyivToEpoch(addDays(date, 1), 0);
   const out = [];
-  for (const e of placeOutages(schedule, place)) {
+  for (const e of placeOutages(schedule, place, opts)) {
     const a = Math.max(e.start, dayStart), b = Math.min(e.end, dayEnd);
     if (a < b) out.push({ from: Math.round((a - dayStart) / MIN), to: Math.round((b - dayStart) / MIN), kinds: e.kinds });
   }
@@ -158,12 +173,20 @@ export function dayFingerprint(schedule, place, date) {
   const day = schedule?.days?.[date];
   const planned = plannedFor(schedule, place).filter((p) => kyivParts(p.start).date === date || kyivParts(p.end).date === date);
   if (!day && !planned.length) return null;
-  return dayRanges(schedule, place, date).map((r) => `${r.from}-${r.to}`).join(',') || 'none';
+  return dayRanges(schedule, place, date, { emergency: false }).map((r) => `${r.from}-${r.to}`).join(',') || 'none';
+}
+
+/** Підпис до інтервалу, якщо він не з графіка ГПВ. */
+export function rangeNote(kinds) {
+  if (kinds.includes('gpv')) return '';
+  if (kinds.includes('emergency')) return ' (аварійне)';
+  if (kinds.includes('planned')) return ' (планове)';
+  return '';
 }
 
 export function describeRanges(ranges) {
   if (!ranges.length) return 'без відключень';
-  const list = ranges.map((r) => `${fmtMinutes(r.from)}–${fmtMinutes(r.to)}${r.kinds.includes('planned') && !r.kinds.includes('gpv') ? ' (планове)' : ''}`).join(', ');
+  const list = ranges.map((r) => `${fmtMinutes(r.from)}–${fmtMinutes(r.to)}${rangeNote(r.kinds)}`).join(', ');
   const total = ranges.reduce((n, r) => n + r.to - r.from, 0);
   return `${list} · без світла ${fmtHours(total)}`;
 }

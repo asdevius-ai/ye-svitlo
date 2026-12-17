@@ -135,6 +135,7 @@ function render(warning = '') {
     ${rows([
       ['Перед відключенням', num(sub.usage.beforeOff), pct(sub.usage.beforeOff, sub.total)],
       ['Перед увімкненням', num(sub.usage.beforeOn), pct(sub.usage.beforeOn, sub.total)],
+      ['Аварійні відключення', num(sub.usage.emergency || 0), pct(sub.usage.emergency || 0, sub.total)],
       ['Зміни графіка', num(sub.usage.onChange), pct(sub.usage.onChange, sub.total)],
       ['Ранкове зведення', num(sub.usage.digest), pct(sub.usage.digest, sub.total)],
       ['Тихі години', num(sub.usage.quiet), pct(sub.usage.quiet, sub.total)],
@@ -145,6 +146,7 @@ function render(warning = '') {
       ['Останнє оновлення графіка', sched ? `${fmtTime(sched.fetchedAt)} (${fresh} хв тому)` : '—', fresh != null && fresh > 15 ? '⚠️ давно не оновлювався' : ''],
       ['Дні в графіку', sched ? sched.days.map(fmtDateHuman).join(', ') || '—' : '—'],
       ['Планових відключень у місті', sched ? num(sched.planned) : '—'],
+      ['Аварійних зараз у місті', sched ? num(sched.emergency || 0) : '—'],
       ['Помилки збору', sched?.errors?.length ? `⚠️ ${sched.errors.length}` : 'немає', sched?.errors?.map(esc).join('; ')],
     ])}
 

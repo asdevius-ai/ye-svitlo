@@ -19,11 +19,16 @@ function dmy(date) {
   return `${d}.${m}.${y}`;
 }
 
-export async function collectPlanned(today) {
-  const range = `${dmy(today)} - ${dmy(addDays(today, 5))}`;
+/**
+ * Відключення з /shutdown/eventlist по Хмельницькому РЕМ, лише місто.
+ * TypeId=2 — планові (на 5 днів уперед), TypeId=1 — аварійні (з учора: нічні аварії ще можуть тривати).
+ * Аварійне зникає зі списку, щойно світло відновили.
+ */
+async function collectEventList(typeId, from, to, { keepOverdue = false } = {}) {
+  const range = `${dmy(from)} - ${dmy(to)}`;
   const all = [];
   for (let page = 1; page <= 6; page++) {
-    const body = new URLSearchParams({ TypeId: '2', RemId: REM_KHMELNYTSKYI, PageNumber: String(page), DateRange: range });
+    const body = new URLSearchParams({ TypeId: typeId, RemId: REM_KHMELNYTSKYI, PageNumber: String(page), DateRange: range });
     const html = await getText(`${BASE}/shutdown/eventlist`, {
       method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
     });
@@ -31,11 +36,15 @@ export async function collectPlanned(today) {
     if (!hasNextPage(html, page)) break;
   }
   return all
-    .filter((p) => p.city.startsWith(CITY_PREFIX) && p.end > Date.now() - 3600_000)
+    // Аварійне лишається, доки воно в списку, навіть якщо орієнтовний час відновлення минув.
+    .filter((p) => p.city.startsWith(CITY_PREFIX) && (keepOverdue || p.end > Date.now() - 3600_000))
     .map(({ kind, start, end, streets }) => ({ kind, start, end, streets }));
 }
 
-/** Повний знімок: { days: {date: {queues, updated, note}}, planned: [...], sources, errors, fetchedAt } */
+export const collectPlanned = (today) => collectEventList('2', today, addDays(today, 5));
+export const collectEmergency = (today) => collectEventList('1', addDays(today, -1), addDays(today, 1), { keepOverdue: true });
+
+/** Повний знімок: { days: {date: {queues, updated, note}}, planned: [...], emergency: [...], sources, errors, fetchedAt } */
 export async function collectSchedule(now = Date.now()) {
   const today = todayKyiv(now);
   const yesterday = addDays(today, -1);
@@ -68,8 +77,11 @@ export async function collectSchedule(now = Date.now()) {
     sources.push('/page/pogodinni-vidkljuchennja');
   } catch (e) { errors.push(String(e.message || e)); }
 
-  let planned = [];
-  try { planned = await collectPlanned(today); } catch (e) { errors.push(String(e.message || e)); }
+  // Помилки з префіксом джерела: за ним mergeSnapshot вирішує, чи залишити попередні дані.
+  const [planned, emergency] = await Promise.all([
+    collectPlanned(today).catch((e) => { errors.push(`planned: ${e.message || e}`); return []; }),
+    collectEmergency(today).catch((e) => { errors.push(`emergency: ${e.message || e}`); return []; }),
+  ]);
 
-  return { days, planned, sources, errors, fetchedAt: now };
+  return { days, planned, emergency, sources, errors, fetchedAt: now };
 }

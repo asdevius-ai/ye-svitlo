@@ -132,6 +132,7 @@ button { cursor: pointer; }
 .bar.small { height: 18px; border-radius: 5px; }
 .bar .seg { position: absolute; top: 0; bottom: 0; background: var(--light-off); }
 .bar .seg.planned { background: repeating-linear-gradient(135deg, var(--red) 0 6px, #c4271f 6px 12px); }
+.bar .seg.emergency { background: repeating-linear-gradient(45deg, var(--orange) 0 6px, #c76f00 6px 12px); }
 .bar .now { position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px; background: var(--red); border-radius: 1px; box-shadow: 0 0 0 1px var(--card); }
 .bar .tick { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(127, 127, 127, 0.18); }
 .hours { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-2); margin-top: 5px; font-variant-numeric: tabular-nums; }
@@ -139,6 +140,7 @@ button { cursor: pointer; }
 .range { font-size: 15px; font-variant-numeric: tabular-nums; padding: 5px 10px; border-radius: 8px; background: var(--fill); }
 .range.past { opacity: 0.45; text-decoration: line-through; }
 .range.planned { background: rgba(255, 59, 48, 0.15); color: var(--red); }
+.range.emergency { background: rgba(255, 149, 0, 0.18); color: var(--text); font-weight: 600; }
 .empty-note { color: var(--text-2); font-size: 15px; padding: 4px 0; }
 
 /* ---------- Таблиця всіх черг ---------- */

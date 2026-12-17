@@ -1,6 +1,6 @@
 // «Є світло?» — Cloudflare Worker: збирає графіки з hoe.com.ua, віддає їх PWA і надсилає push.
 import {
-  QUEUES, addDays, dayFingerprint, dayRanges, describeRanges, fmtDateHuman, fmtDuration, fmtTime,
+  QUEUES, addDays, dayFingerprint, emergencyFor, dayRanges, describeRanges, fmtDateHuman, fmtDuration, fmtTime,
   inQuietHours, kyivParts, placeOutages,
 } from '../../web/js/core.js';
 import { collectSchedule } from './collect.js';
@@ -55,10 +55,12 @@ function mergeSnapshot(snap, prev) {
   const days = {};
   for (const [d, v] of Object.entries(prev?.days || {})) if (d >= today) days[d] = v;
   Object.assign(days, snap.days);
-  const plannedFailed = snap.errors.some((e) => /eventlist/.test(e));
+  // Якщо джерело не відповіло — лишаємо попередні дані, а не порожній список.
+  const failed = (src) => snap.errors.some((e) => e.startsWith(`${src}:`));
   return {
     days,
-    planned: plannedFailed ? (prev?.planned || []) : snap.planned,
+    planned: failed('planned') ? (prev?.planned || []) : (snap.planned || []),
+    emergency: failed('emergency') ? (prev?.emergency || []) : (snap.emergency || []),
     fetchedAt: snap.fetchedAt,
     errors: snap.errors,
   };
@@ -90,6 +92,7 @@ export function cleanSettings(s = {}) {
     beforeOff: mins(s.beforeOff),
     beforeOn: mins(s.beforeOn),
     onChange: !!s.onChange,
+    emergency: s.emergency !== false, // за замовчуванням увімкнено (і для старих підписок)
     digest: isTime(s.digest) ? s.digest : null,
     quiet: isTime(s.quiet?.from) && isTime(s.quiet?.to) ? { from: s.quiet.from, to: s.quiet.to } : null,
   };
@@ -108,7 +111,22 @@ function buildMessages(sub, settings, schedule, sentMap, now) {
   const get = (k) => sentMap.get(`${sub.id}|${k}`);
 
   for (const place of settings.places) {
-    const events = placeOutages(schedule, place);
+    // Нагадування — лише за графіком і плановими: в аварійних немає точного часу відновлення.
+    const events = placeOutages(schedule, place, { emergency: false });
+
+    // Аварійне на адресі: одне повідомлення, коли воно з'явилось (тихі години — відкладаємо).
+    if (settings.emergency && !quiet) {
+      for (const e of emergencyFor(schedule, place)) {
+        const key = `em:${place.id}:${e.start}`;
+        if (get(key)) continue; // аварія триває, доки вона в списку обленерго, навіть якщо орієнтовний час минув
+        msgs.push({
+          title: '⚠️ Аварійне відключення',
+          body: `${placeLabel(place)}: аварія на вашій адресі з ${fmtTime(e.start)}. ${e.end > now ? `Світло орієнтовно до ${fmtTime(e.end)} — точний час обленерго не повідомляє.` : 'Час відновлення поки невідомий.'}`,
+          tag: `em-${place.id}`,
+        });
+        marks.push([key, '1']);
+      }
+    }
 
     if (settings.beforeOff && !quiet) {
       for (const e of events) {
@@ -252,7 +270,7 @@ async function buildStats(env, now = Date.now()) {
 
   const subs = subsRes.results;
   const byPlatform = {}, byQueue = {}, newByDay = {};
-  const usage = { beforeOff: 0, beforeOn: 0, onChange: 0, digest: 0, quiet: 0 };
+  const usage = { beforeOff: 0, beforeOn: 0, onChange: 0, emergency: 0, digest: 0, quiet: 0 };
   let places = 0, withAddress = 0;
   for (const s of subs) {
     const p = platformOf(s.endpoint);
@@ -266,6 +284,7 @@ async function buildStats(env, now = Date.now()) {
     if (st.beforeOff) usage.beforeOff++;
     if (st.beforeOn) usage.beforeOn++;
     if (st.onChange) usage.onChange++;
+    if (st.emergency) usage.emergency++;
     if (st.digest) usage.digest++;
     if (st.quiet) usage.quiet++;
     const d = kyivParts(s.created).date;
@@ -290,7 +309,7 @@ async function buildStats(env, now = Date.now()) {
       unsubscribe: Object.values(metric('unsubscribe')).reduce((a, b) => a + b, 0),
       expired: Object.values(metric('expired')).reduce((a, b) => a + b, 0),
     },
-    schedule: schedule ? { fetchedAt: schedule.fetchedAt, days: Object.keys(schedule.days || {}), planned: (schedule.planned || []).length, errors: schedule.errors || [] } : null,
+    schedule: schedule ? { fetchedAt: schedule.fetchedAt, days: Object.keys(schedule.days || {}), planned: (schedule.planned || []).length, emergency: (schedule.emergency || []).length, errors: schedule.errors || [] } : null,
     clientLog: (clientLog || []).slice(0, 20),
   };
 }
@@ -428,7 +447,7 @@ export default {
   async scheduled(event, env, ctx) {
     const { schedule } = await refreshSchedule(env);
     const r = await notifyAll(env, schedule);
-    console.log('cron', JSON.stringify({ days: Object.keys(schedule.days), planned: schedule.planned.length, errors: schedule.errors, ...r }));
+    console.log('cron', JSON.stringify({ days: Object.keys(schedule.days), planned: schedule.planned.length, emergency: (schedule.emergency || []).length, errors: schedule.errors, ...r }));
   },
 };
 
