@@ -110,4 +110,36 @@ assert.equal(p.updated, '12:00');
   assert.deepEqual(m2.planned, prev.planned); assert.deepEqual(m2.emergency, []);
 }
 
+// 14. Усунуті аварії: зникла зі списку → emergencyDone; збій джерела не «усуває»; повернулась — знову активна.
+{
+  const E = '2026-12-17';
+  const A = { kind: 'Аварійні', start: at(E, '16:45'), end: at(E, '22:45'), streets: [{ street: 'вул. Зарічанська', houses: ['44/1'] }] };
+  const B = { kind: 'Аварійні', start: at(E, '16:38'), end: at(E, '22:38'), streets: [{ street: 'вул. Водопровідна', houses: ['75'] }] };
+  const t1 = at(E, '18:00');
+  const m1 = mergeSnapshot({ days: {}, planned: [], emergency: [B], errors: [], fetchedAt: t1 }, { days: {}, planned: [], emergency: [A, B] });
+  assert.deepEqual(m1.emergency, [B]); assert.equal(m1.emergencyDone.length, 1); assert.equal(m1.emergencyDone[0].start, A.start); assert.equal(m1.emergencyDone[0].resolvedAt, t1);
+  const m2 = mergeSnapshot({ days: {}, planned: [], emergency: [], errors: ['emergency: eventlist 1: неочікувана сторінка'], fetchedAt: t1 }, { days: {}, planned: [], emergency: [A, B] });
+  assert.equal(m2.emergencyDone.length, 0); assert.equal(m2.emergency.length, 2);
+  const m3 = mergeSnapshot({ days: {}, planned: [], emergency: [A, B], errors: [], fetchedAt: t1 + 300_000 }, m1);
+  assert.equal(m3.emergencyDone.length, 0);
+  const m4 = mergeSnapshot({ days: {}, planned: [], emergency: [B], errors: [], fetchedAt: t1 + 40 * 3600_000 }, m1);
+  assert.equal(m4.emergencyDone.length, 0); // забуваємо через 36 год
+
+  // «Світло повернули»: лише якщо ми повідомляли про аварію; під час графіка — інший текст; при іншій аварії — мовчки.
+  const zar = { id: 'z1', name: 'Тато', queue: '2.2', street: 'вул. Зарічанська', house: '44/1' };
+  const st = cleanSettings({ places: [zar], onChange: false });
+  const go = (sch, now, sent) => buildMessages({ id: 's3' }, st, sch, new Map(Object.entries(sent).map(([k, v]) => [`s3|${k}`, v])), now);
+  const schDone = { days: { [E]: { queues: { '2.2': [[1380, 1440]] } } }, planned: [], emergency: [], emergencyDone: m1.emergencyDone };
+  const emKey = `em:z1:${A.start}`;
+  let r = go(schDone, at(E, '18:05'), { [emKey]: '1' });
+  assert.equal(r.msgs.length, 1); assert.match(r.msgs[0].title, /Світло повернули/); assert.match(r.msgs[0].body, /близько 18:00 \(була з 16:45\)/);
+  assert.equal(go(schDone, at(E, '18:05'), {}).msgs.length, 0); // про аварію не повідомляли
+  assert.equal(go(schDone, at(E, '18:10'), { [emKey]: '1', [`emr:z1:${A.start}`]: '1' }).msgs.length, 0); // без повторів
+  r = go({ ...schDone, days: { [E]: { queues: { '2.2': [[1050, 1200]] } } } }, at(E, '18:05'), { [emKey]: '1' });
+  assert.match(r.msgs[0].title, /Аварію усунуто/); assert.match(r.msgs[0].body, /за графіком до 20:00/);
+  const other = { ...A, start: at(E, '17:30'), end: at(E, '23:30') };
+  r = go({ ...schDone, emergency: [other] }, at(E, '18:05'), { [emKey]: '1', [`em:z1:${other.start}`]: '1' });
+  assert.equal(r.msgs.length, 0); assert.ok(r.marks.some(([k]) => k === `emr:z1:${A.start}`));
+}
+
 console.log('✅ Усі тести пройдено');

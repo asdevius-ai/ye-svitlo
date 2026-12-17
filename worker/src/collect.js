@@ -1,6 +1,6 @@
 // Збір актуальних даних з hoe.com.ua.
 import { addDays, todayKyiv } from '../../web/js/core.js';
-import { findGpvPosts, hasNextPage, parseGpvHtml, parsePlanned } from './parse.js';
+import { findGpvPosts, hasNextPage, htmlToText, parseGpvHtml, parsePlanned } from './parse.js';
 
 const BASE = 'https://hoe.com.ua';
 const UA = { 'User-Agent': 'Mozilla/5.0 (compatible; ye-svitlo/1.0; +https://github.com)', 'Accept-Language': 'uk' };
@@ -21,8 +21,9 @@ function dmy(date) {
 
 /**
  * Відключення з /shutdown/eventlist по Хмельницькому РЕМ, лише місто.
- * TypeId=2 — планові (на 5 днів уперед), TypeId=1 — аварійні (з учора: нічні аварії ще можуть тривати).
- * Аварійне зникає зі списку, щойно світло відновили.
+ * TypeId=2 — планові (на 5 днів уперед), TypeId=1 — аварійні.
+ * Для аварійних обленерго ігнорує дати й віддає всі, що тривають зараз; аварія зникає, щойно світло відновили.
+ * Тому сторінку без заголовка списку («виберіть РЕМ», помилка сайту) вважаємо збоєм, а не «аварій немає».
  */
 async function collectEventList(typeId, from, to, { keepOverdue = false } = {}) {
   const range = `${dmy(from)} - ${dmy(to)}`;
@@ -32,6 +33,7 @@ async function collectEventList(typeId, from, to, { keepOverdue = false } = {}) 
     const html = await getText(`${BASE}/shutdown/eventlist`, {
       method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
     });
+    if (!/відключення\s*-\s*Хмельницький РЕМ/i.test(htmlToText(html))) throw new Error(`eventlist ${typeId}: неочікувана сторінка`);
     all.push(...parsePlanned(html));
     if (!hasNextPage(html, page)) break;
   }

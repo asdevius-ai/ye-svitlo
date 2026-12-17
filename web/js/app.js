@@ -1,11 +1,11 @@
 import { API_BASE } from './config.js';
 import {
   QUEUES, addDays, dayRanges, fmtDateHuman, fmtDuration, fmtHours, fmtMinutes, fmtTime,
-  emergencyFor, kyivParts, normHouse, normStreet, plannedFor, statusAt, todayKyiv,
+  emergencyDoneFor, emergencyFor, kyivParts, normHouse, normStreet, plannedFor, statusAt, todayKyiv,
 } from './core.js';
 
 /** Показується в налаштуваннях; змінювати разом з VERSION у sw.js. */
-const APP_VERSION = 'v7';
+const APP_VERSION = 'v8';
 
 // ---------- Стан ----------
 const LS = 'ye-svitlo:v1';
@@ -95,7 +95,7 @@ function visitParams() {
   return new URLSearchParams({ d: device, p, i: isStandalone() ? '1' : '0' }).toString();
 }
 /** Вміст графіка без службових полів — щоб зрозуміти, чи щось змінилось після оновлення. */
-const scheduleContent = (s) => (s ? JSON.stringify([s.days, s.planned, s.emergency]) : '');
+const scheduleContent = (s) => (s ? JSON.stringify([s.days, s.planned, s.emergency, s.emergencyDone]) : '');
 
 const FETCH_TIMEOUT = 15_000;
 let inflight = null; // AbortController поточного запиту
@@ -160,6 +160,7 @@ async function loadAddresses() {
 // ---------- Дрібні компоненти ----------
 /** Клас інтервалу: аварійне — завжди помітне; планове — якщо не збігається з графіком ГПВ. */
 function rangeClass(kinds = []) {
+  if (kinds.includes('emergencyDone')) return ' emergency done';
   if (kinds.includes('emergency')) return ' emergency';
   if (kinds.includes('planned') && !kinds.includes('gpv')) return ' planned';
   return '';
@@ -251,7 +252,10 @@ function dayCardHtml(place, date, label) {
   // Графік і планові — окремо від аварій: аварію малюємо поверх, щоб було видно, де закінчився графік.
   const ranges = dayRanges(schedule, place, date, { emergency: false });
   const emRanges = dayRanges({ emergency: schedule?.emergency }, place, date);
-  const all = dayRanges(schedule, place, date);
+  // Усунуті аварії: від початку до моменту, коли вони зникли зі списку обленерго.
+  const done = (schedule?.emergencyDone || []).map((e) => ({ ...e, end: e.resolvedAt }));
+  const doneRanges = dayRanges({ emergency: done }, place, date).map((r) => ({ ...r, kinds: ['emergencyDone'] }));
+  const all = dayRanges({ ...schedule, emergency: [...(schedule?.emergency || []), ...done] }, place, date);
   const hasExtra = all.some((r) => r.kinds.includes('planned') || r.kinds.includes('emergency'));
   if (!day && !hasExtra) {
     const msg = date === today ? 'Графік на сьогодні ще не опубліковано.' : 'Графік на завтра ще не опубліковано. Зазвичай він з\'являється ввечері.';
@@ -260,10 +264,11 @@ function dayCardHtml(place, date, label) {
   }
   const nowMin = date === today ? kyivParts().minutes : null;
   const total = all.reduce((n, r) => n + r.to - r.from, 0);
-  const chips = ranges.length || emRanges.length
-    ? [...ranges, ...emRanges].map((r) => {
+  const extra = [...doneRanges, ...emRanges];
+  const chips = ranges.length || extra.length
+    ? [...ranges, ...extra].map((r) => {
       const past = nowMin != null && r.to <= nowMin;
-      const em = r.kinds.includes('emergency') ? ' ⚠️ аварія' : '';
+      const em = r.kinds.includes('emergencyDone') ? ' · аварія, усунуто' : r.kinds.includes('emergency') ? ' ⚠️ аварія' : '';
       return `<span class="range${past ? ' past' : ''}${rangeClass(r.kinds)}">${fmtMinutes(r.from)}–${fmtMinutes(r.to)}${em}</span>`;
     }).join('')
     : '<div class="empty-note">Відключень не заплановано 🎉</div>';
@@ -271,7 +276,7 @@ function dayCardHtml(place, date, label) {
   return `<div class="section-title big">${label}<span style="font-weight:400;color:var(--text-2);font-size:17px"> · ${fmtDateHuman(date)}</span></div>
     <div class="timeline-card">
       <div class="timeline-head"><span class="t">Без світла: ${fmtHours(total)}</span><span class="s">зі світлом ${fmtHours(1440 - total)}</span></div>
-      ${barHtml([...ranges, ...emRanges], { now: nowMin })}${hoursLabels()}
+      ${barHtml([...ranges, ...extra], { now: nowMin })}${hoursLabels()}
       <div class="ranges">${chips}</div>${note}
     </div>`;
 }
@@ -279,8 +284,14 @@ function dayCardHtml(place, date, label) {
 /** Аварії на адресі: обленерго прибирає їх зі списку, щойно світло відновили. */
 function emergencyHtml(place) {
   const list = emergencyFor(schedule, place);
-  if (!list.length) return '';
   const now = Date.now();
+  if (!list.length) {
+    // Нещодавно усунута аварія (до 12 год) — щоб було видно, що сталося й коли закінчилось.
+    const done = emergencyDoneFor(schedule, place).filter((e) => now - e.resolvedAt < 12 * 3600_000).sort((a, b) => b.resolvedAt - a.resolvedAt)[0];
+    if (!done) return '';
+    return `<div class="banner ok"><div class="b-icon">✅</div><div><div class="b-title">Аварію на вашій адресі усунуто</div>
+      <div class="b-text">Аварійне відключення з ${fmtTime(done.start)} закрито близько ${fmtTime(done.resolvedAt)}.</div></div></div>`;
+  }
   const items = list.map((p) => `з ${fmtTime(p.start)}${p.end > now ? `, орієнтовно до ${fmtTime(p.end)}` : ''}`).join('; ');
   return `<div class="banner danger"><div class="b-icon">⚠️</div><div><div class="b-title">Аварійне відключення на вашій адресі</div>
     <div class="b-text">${items}. Точний час відновлення обленерго не повідомляє; запис зникне, щойно аварію усунуть.</div></div></div>`;

@@ -104,6 +104,9 @@ export const plannedFor = (schedule, place) => eventsAt(schedule?.planned, place
 /** Аварійні відключення на адресі місця. Кінець — лише орієнтовний (обленерго ставить «+6 год»). */
 export const emergencyFor = (schedule, place) => eventsAt(schedule?.emergency, place);
 
+/** Усунуті аварії на адресі (зникли зі списку обленерго): {…, resolvedAt}. */
+export const emergencyDoneFor = (schedule, place) => eventsAt(schedule?.emergencyDone, place);
+
 // ---------- Події відключень ----------
 
 /**

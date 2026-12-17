@@ -1,6 +1,6 @@
 // «Є світло?» — Cloudflare Worker: збирає графіки з hoe.com.ua, віддає їх PWA і надсилає push.
 import {
-  QUEUES, addDays, dayFingerprint, emergencyFor, dayRanges, describeRanges, fmtDateHuman, fmtDuration, fmtTime,
+  QUEUES, addDays, dayFingerprint, emergencyDoneFor, emergencyFor, dayRanges, describeRanges, fmtDateHuman, fmtDuration, fmtTime,
   inQuietHours, kyivParts, placeOutages,
 } from '../../web/js/core.js';
 import { collectSchedule } from './collect.js';
@@ -57,10 +57,24 @@ function mergeSnapshot(snap, prev) {
   Object.assign(days, snap.days);
   // Якщо джерело не відповіло — лишаємо попередні дані, а не порожній список.
   const failed = (src) => snap.errors.some((e) => e.startsWith(`${src}:`));
+
+  // Аварія, що зникла зі списку обленерго, — усунута. Запам'ятовуємо її на 36 год (шкала дня, «Світло повернули»).
+  // Подію впізнаємо за часом початку: обленерго може дописувати будинки, але початок не змінює.
+  let emergency, emergencyDone = (prev?.emergencyDone || []).filter((e) => e.resolvedAt > snap.fetchedAt - 36 * 3600_000);
+  if (failed('emergency')) emergency = prev?.emergency || [];
+  else {
+    emergency = snap.emergency || [];
+    const active = new Set(emergency.map((e) => e.start));
+    emergencyDone = emergencyDone.filter((e) => !active.has(e.start)); // аварію відновили в списку — знову активна
+    for (const e of prev?.emergency || []) {
+      if (!active.has(e.start) && !emergencyDone.some((d) => d.start === e.start)) emergencyDone.push({ ...e, resolvedAt: snap.fetchedAt });
+    }
+  }
   return {
     days,
     planned: failed('planned') ? (prev?.planned || []) : (snap.planned || []),
-    emergency: failed('emergency') ? (prev?.emergency || []) : (snap.emergency || []),
+    emergency,
+    emergencyDone,
     fetchedAt: snap.fetchedAt,
     errors: snap.errors,
   };
@@ -124,6 +138,18 @@ function buildMessages(sub, settings, schedule, sentMap, now) {
           body: `${placeLabel(place)}: аварія на вашій адресі з ${fmtTime(e.start)}. ${e.end > now ? `Світло орієнтовно до ${fmtTime(e.end)} — точний час обленерго не повідомляє.` : 'Час відновлення поки невідомий.'}`,
           tag: `em-${place.id}`,
         });
+        marks.push([key, '1']);
+      }
+      // Аварію усунули — лише тим, кому ми про неї повідомляли, і не пізніше ніж через 12 год.
+      for (const e of emergencyDoneFor(schedule, place)) {
+        const key = `emr:${place.id}:${e.start}`;
+        if (get(key) || !get(`em:${place.id}:${e.start}`) || now - e.resolvedAt > 12 * 3600_000) continue;
+        // На адресі ще інша аварія — світло не повернули; позначаємо мовчки.
+        if (emergencyFor(schedule, place).some((x) => x.start <= now)) { marks.push([key, '1']); continue; }
+        const sched = events.find((x) => x.start <= now && now < x.end);
+        msgs.push(sched
+          ? { title: '✅ Аварію усунуто', body: `${placeLabel(place)}: аварію усунуто близько ${fmtTime(e.resolvedAt)}, але зараз відключення за графіком до ${fmtTime(sched.end)}.`, tag: `em-${place.id}` }
+          : { title: '💡 Світло повернули', body: `${placeLabel(place)}: аварію усунуто близько ${fmtTime(e.resolvedAt)} (була з ${fmtTime(e.start)}).`, tag: `em-${place.id}` });
         marks.push([key, '1']);
       }
     }
