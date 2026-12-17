@@ -5,7 +5,7 @@ import {
 } from './core.js';
 
 /** Показується в налаштуваннях; змінювати разом з VERSION у sw.js. */
-const APP_VERSION = 'v8';
+const APP_VERSION = 'v9';
 
 // ---------- Стан ----------
 const LS = 'ye-svitlo:v1';
@@ -25,6 +25,7 @@ let addresses = null; // { streets, sourceDate }
 let addressIndex = null;
 let sheet = null; // стан відкритого аркуша
 let pushStatus = null; // 'denied' | 'error' | null
+let homeSig = null; // підпис стану головної — tick() перебудовує екран, лише коли він змінився
 
 function loadJson(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } }
 function loadState() {
@@ -166,13 +167,24 @@ function rangeClass(kinds = []) {
   return '';
 }
 
+/** Підпис інтервалу для підказки при дотику до шкали. */
+function rangeLabel(kinds = []) {
+  if (kinds.includes('emergencyDone')) return 'аварія, усунуто';
+  if (kinds.includes('emergency')) return 'аварія';
+  if (kinds.includes('planned') && !kinds.includes('gpv')) return 'планове відключення';
+  return 'немає світла';
+}
+
+/**
+ * Шкала доби. now — хвилини від півночі (позначка «зараз», її рухає tick()).
+ * Позначка «зараз» — поза .bar, щоб пульсуюча точка не обрізалась.
+ */
 function barHtml(ranges, { now = null, small = false } = {}) {
   const ticks = [6, 12, 18].map((h) => `<div class="tick" style="left:${(h / 24) * 100}%"></div>`).join('');
-  const segs = ranges.map((r) => {
-    return `<div class="seg${rangeClass(r.kinds)}" style="left:${r.from / 14.4}%;width:${(r.to - r.from) / 14.4}%"></div>`;
-  }).join('');
-  const nowM = now != null ? `<div class="now" style="left:${now / 14.4}%"></div>` : '';
-  return `<div class="bar${small ? ' small' : ''}">${ticks}${segs}${nowM}</div>`;
+  const segs = ranges.map((r) => `<div class="seg${rangeClass(r.kinds)}" style="left:${r.from / 14.4}%;width:${(r.to - r.from) / 14.4}%"></div>`).join('');
+  const nowM = now != null ? `<div class="now" data-now style="left:${now / 14.4}%"></div>` : '';
+  const tips = small ? '' : ` data-tips="${esc(JSON.stringify(ranges.map((r) => [r.from, r.to, rangeLabel(r.kinds)])))}"`;
+  return `<div class="bar-wrap${small ? ' small' : ''}"${tips}><div class="bar${small ? ' small' : ''}">${ticks}${segs}</div>${nowM}</div>`;
 }
 
 const hoursLabels = () => `<div class="hours"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>`;
@@ -186,9 +198,13 @@ const shareIcon = `<svg class="share-icon" viewBox="0 0 15 18" fill="none" strok
 function toast(text, ms = 2600) {
   const t = $('#toast');
   t.textContent = text;
+  t.classList.remove('out');
   t.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { t.hidden = true; }, ms);
+  toast.timer = setTimeout(() => {
+    t.classList.add('out');
+    toast.timer = setTimeout(() => { t.hidden = true; t.classList.remove('out'); }, 220);
+  }, ms);
 }
 
 function placeSubtitle(p) {
@@ -197,54 +213,114 @@ function placeSubtitle(p) {
 }
 
 // ---------- Головна ----------
-function statusCardHtml(place) {
-  const now = Date.now();
+
+/**
+ * Що показує картка статусу: стан, період (from–to) для прогресу і момент, до якого йде відлік.
+ * sig — «підпис» стану: якщо він змінився, tick() перемальовує екран повністю.
+ */
+function statusModel(place, now = Date.now()) {
+  if (!schedule) return { kind: 'loading', sig: `loading|${!!loadError}` };
   const today = todayKyiv(now);
-  if (!schedule) {
-    return `<div class="status unknown"><div class="icon">⏳</div><div class="headline">${loadError ? 'Немає даних' : 'Завантаження…'}</div><div class="sub">${esc(loadError || 'Отримую графік від обленерго')}</div></div>`;
-  }
   const st = statusAt(schedule, place, now);
   const todayKnown = !!schedule.days?.[today] || plannedFor(schedule, place).length > 0 || emergencyFor(schedule, place).length > 0;
-  const badge = `<div class="place">${esc(place.name)} · ${esc(place.queue)}</div>`;
-
+  let m;
   if (st.current) {
-    const tail = st.current.end >= st.knownUntil ? ' (кінець відомого графіка)' : '';
     const kinds = st.current.kinds;
     if (kinds.includes('emergency')) {
-      // У аварій обленерго дає лише орієнтовний час відновлення.
-      const left = st.current.end - now;
       const em = emergencyFor(schedule, place).filter((p) => p.start <= now).sort((a, b) => a.start - b.start)[0];
-      const since = em ? fmtTime(em.start) : fmtTime(st.current.start);
-      const before = kinds.includes('gpv') && em && st.current.start < em.start ? ` (за графіком — з ${fmtTime(st.current.start)})` : '';
-      return `<div class="status off">${badge}<div class="icon">⚠️</div>
-        <div class="headline">Світла немає</div>
-        <div class="sub">Аварійне відключення з ${since}${before}</div>
-        <div class="countdown">${left > 0 ? fmtDuration(left) : 'невідомо'}</div>
-        <div class="countdown-label">${left > 0 ? `орієнтовно до ${fmtTime(st.current.end)} — точний час обленерго не повідомляє` : 'орієнтовний час минув, аварію ще не закрито'}</div></div>`;
+      m = { kind: 'emergency', from: em?.start ?? st.current.start, to: st.current.end, gpvFrom: kinds.includes('gpv') && em && st.current.start < em.start ? st.current.start : null };
+    } else {
+      m = { kind: 'off', from: st.current.start, to: st.current.end, planned: kinds.includes('planned') && !kinds.includes('gpv'), lastKnown: st.current.end >= st.knownUntil };
     }
-    const planned = kinds.includes('planned') && !kinds.includes('gpv');
+  } else if (!todayKnown) {
+    m = { kind: 'unknown' };
+  } else if (st.next) {
+    // Світло є з кінця останнього відключення (якщо воно було сьогодні або вчора).
+    const ended = st.events.filter((e) => e.end <= now).map((e) => e.end);
+    m = { kind: 'on', from: ended.length ? Math.max(...ended) : null, to: st.next.start, nextEnd: st.next.end, nextDay: kyivParts(st.next.start).date !== today };
+  } else {
+    m = { kind: 'clear', until: st.knownUntil ? (kyivParts(st.knownUntil - 1).date === today ? 'до кінця дня' : 'до кінця завтрашнього дня') : '' };
+  }
+  m.st = st;
+  m.sig = `${m.kind}|${m.from ?? ''}|${m.to ?? ''}|${today}`;
+  return m;
+}
+
+const progressOf = (m, now) => (m.from && m.to > m.from ? Math.min(100, Math.max(0, ((now - m.from) / (m.to - m.from)) * 100)) : null);
+const countdownText = (m, now) => (m.to > now ? fmtDuration(m.to - now) : 'невідомо');
+
+function progressHtml(m, now, left, right) {
+  const p = progressOf(m, now);
+  if (p == null) return '';
+  return `<div class="progress${m.kind === 'emergency' ? ' striped' : ''}"><div class="fill" data-progress style="width:${p.toFixed(1)}%"></div></div>
+    <div class="progress-labels"><span>${left}</span><span>${right}</span></div>`;
+}
+
+function statusCardHtml(place) {
+  const now = Date.now();
+  const m = statusModel(place, now);
+  if (m.kind === 'loading') {
+    if (loadError) return `<div class="status unknown"><div class="icon">📡</div><div class="headline">Немає даних</div><div class="sub">${esc(loadError)}</div></div>`;
+    return `<div class="status skeleton" aria-label="Завантаження"><div class="sk sk-icon"></div><div class="sk sk-title"></div><div class="sk sk-line"></div><div class="sk sk-big"></div></div>`;
+  }
+  const badge = `<div class="place">${esc(place.name)} · ${esc(place.queue)}</div>`;
+  const cd = (label) => `<div class="countdown" data-countdown>${countdownText(m, now)}</div><div class="countdown-label">${label}</div>`;
+
+  if (m.kind === 'emergency') {
+    const before = m.gpvFrom ? ` · за графіком з ${fmtTime(m.gpvFrom)}` : '';
+    const label = m.to > now ? `орієнтовно до ${fmtTime(m.to)} — точний час обленерго не повідомляє` : 'орієнтовний час минув, аварію ще не закрито';
+    return `<div class="status emergency">${badge}<div class="icon">⚠️</div>
+      <div class="headline">Світла немає</div>
+      <div class="sub">Аварійне відключення з ${fmtTime(m.from)}${before}</div>
+      ${cd(label)}${progressHtml(m, now, `з ${fmtTime(m.from)}`, `≈ ${fmtTime(m.to)}`)}</div>`;
+  }
+  if (m.kind === 'off') {
+    const tail = m.lastKnown ? ' (кінець відомого графіка)' : '';
     return `<div class="status off">${badge}<div class="icon">🕯️</div>
       <div class="headline">Світла немає</div>
-      <div class="sub">${planned ? 'Планове відключення' : 'Відключення за графіком'} з ${fmtTime(st.current.start)}</div>
-      <div class="countdown">${fmtDuration(st.current.end - now)}</div>
-      <div class="countdown-label">до увімкнення о ${fmtTime(st.current.end)}${tail}</div></div>`;
+      <div class="sub">${m.planned ? 'Планове відключення' : 'Відключення за графіком'} з ${fmtTime(m.from)}</div>
+      ${cd(`до увімкнення о ${fmtTime(m.to)}${tail}`)}${progressHtml(m, now, `вимкнули о ${fmtTime(m.from)}`, `увімкнуть о ${fmtTime(m.to)}`)}</div>`;
   }
-  if (!todayKnown) {
+  if (m.kind === 'unknown') {
     return `<div class="status unknown">${badge}<div class="icon">🤷</div><div class="headline">Графіка немає</div>
       <div class="sub">На сьогодні обленерго ще не опублікувало графік або відключення не застосовуються.</div></div>`;
   }
-  if (st.next) {
-    const nextDay = kyivParts(st.next.start).date !== today ? ' завтра' : '';
-    return `<div class="status">${badge}<div class="icon">💡</div>
+  if (m.kind === 'on') {
+    return `<div class="status on">${badge}<div class="icon bulb">💡</div>
       <div class="headline">Світло є</div>
-      <div class="sub">Наступне відключення${nextDay} о ${fmtTime(st.next.start)}–${fmtTime(st.next.end)}</div>
-      <div class="countdown">${fmtDuration(st.next.start - now)}</div>
-      <div class="countdown-label">до відключення</div></div>`;
+      <div class="sub">Наступне відключення${m.nextDay ? ' завтра' : ''} о ${fmtTime(m.to)}–${fmtTime(m.nextEnd)}</div>
+      ${cd('до відключення')}${progressHtml(m, now, `світло з ${fmtTime(m.from)}`, `вимкнуть о ${fmtTime(m.to)}`)}</div>`;
   }
-  const until = st.knownUntil ? (kyivParts(st.knownUntil - 1).date === today ? 'до кінця дня' : 'до кінця завтрашнього дня') : '';
-  return `<div class="status">${badge}<div class="icon">💡</div><div class="headline">Світло є</div>
-    <div class="sub">За графіком відключень ${until} більше немає.</div></div>`;
+  return `<div class="status on">${badge}<div class="icon bulb">💡</div><div class="headline">Світло є</div>
+    <div class="sub">За графіком відключень ${m.until} більше немає.</div></div>`;
 }
+
+/** «Далі»: найближчі моменти, коли світло вимкнуть або увімкнуть. */
+function upcomingHtml(place) {
+  const m = statusModel(place);
+  if (!m.st) return '';
+  const now = Date.now();
+  const today = todayKyiv(now);
+  const items = [];
+  for (const e of m.st.events) {
+    const em = e.kinds.includes('emergency');
+    if (e.start > now) items.push({ t: e.start, off: true, em });
+    if (e.end > now) items.push({ t: e.end, off: false, em, edge: e.end >= m.st.knownUntil && !em });
+  }
+  items.sort((a, b) => a.t - b.t);
+  if (!items.length) return '';
+  const rows = items.slice(0, 4).map((it) => {
+    const day = kyivParts(it.t).date;
+    const when = day === today ? '' : day === addDays(today, 1) ? 'завтра · ' : `${fmtDateHuman(day)} · `;
+    const note = it.em ? (it.off ? 'аварія' : 'орієнтовно') : it.edge ? 'кінець відомого графіка' : '';
+    return `<div class="row next-row"><span class="next-dot ${it.off ? 'off' : 'on'}" aria-hidden="true">${it.off ? '●' : '○'}</span>
+      <div class="grow"><div class="title">${it.off ? 'Вимкнуть' : 'Увімкнуть'}</div><div class="subtitle">${when}<span data-rel="${it.t}">${relText(it.t, now)}</span>${note ? ` · ${note}` : ''}</div></div>
+      <span class="next-time">${fmtTime(it.t)}</span></div>`;
+  }).join('');
+  return `<div class="section-title">Далі</div><div class="group">${rows}</div>`;
+}
+
+const relText = (t, now = Date.now()) => (t - now < 60_000 ? 'зараз' : `через ${fmtDuration(t - now)}`);
 
 function dayCardHtml(place, date, label) {
   const today = todayKyiv();
@@ -328,15 +404,20 @@ function renderHome() {
     ? `<div class="banner"><div class="b-icon">🔀</div><div><div class="b-title">Будинок має кілька черг: ${place.queues.map(esc).join(', ')}</div>
        <div class="b-text">Показано чергу ${esc(place.queue)}. Точну чергу для квартири підкаже <a href="${HOE_BOT_URL}" target="_blank" rel="noopener">чат-бот обленерго</a>.</div></div></div>` : '';
   const err = loadError && schedule ? `<div class="banner warn"><div class="b-icon">⚠️</div><div><div class="b-text">${esc(loadError)}</div></div></div>` : '';
-  const sched = schedule ? `${dayCardHtml(place, today, 'Сьогодні')}${dayCardHtml(place, addDays(today, 1), 'Завтра')}${plannedHtml(place)}` : '';
+  const sched = schedule ? `${upcomingHtml(place)}${dayCardHtml(place, today, 'Сьогодні')}${dayCardHtml(place, addDays(today, 1), 'Завтра')}${plannedHtml(place)}` : '';
   const updated = schedule
-    ? `<div class="updated" style="margin-top:22px"><div class="footnote" style="margin:0 4px">Перевірено о ${fmtTime(schedule.fetchedAt)}${schedule.days?.[today]?.updated ? ` · графік обленерго від ${esc(schedule.days[today].updated)}` : ''}.<br>Це прогноз: обленерго може змінити час. Джерело: <a href="${HOE_GPV_URL}" target="_blank" rel="noopener">hoe.com.ua</a></div>
-       <button class="icon-btn${loading ? ' spin' : ''}" id="refresh" aria-label="Оновити">${refreshIcon}</button></div>` : '';
+    ? `<div class="footnote updated-note">Перевірено о ${fmtTime(schedule.fetchedAt)}${schedule.days?.[today]?.updated ? ` · графік обленерго від ${esc(schedule.days[today].updated)}` : ''}.<br>Це прогноз: обленерго може змінити час. Джерело: <a href="${HOE_GPV_URL}" target="_blank" rel="noopener">hoe.com.ua</a></div>` : '';
 
   const install = state.installDismissed ? '' : installBannerHtml({ dismissible: true });
-  el.innerHTML = `<h1 class="large-title">Є світло?<small>Хмельницький</small></h1>${chips}${err}${statusCardHtml(place)}${emergencyHtml(place)}${multi}${install}${sched}${updated}`;
+  // Кнопка оновлення — у заголовку, під рукою; на головній також працює «потягнути вниз».
+  el.innerHTML = `<div class="title-row"><h1 class="large-title">Є світло?<small>Хмельницький</small></h1>
+      <button class="icon-btn big${loading ? ' spin' : ''}" id="refresh" aria-label="Оновити графік">${refreshIcon}</button></div>
+    ${chips}${err}${statusCardHtml(place)}${emergencyHtml(place)}${multi}${install}${sched}${updated}`;
+  homeSig = statusModel(place).sig;
   bindInstallBanner(el);
-  el.querySelectorAll('[data-place]').forEach((b) => { b.onclick = () => { state.active = b.dataset.place; save(); render(); }; });
+  el.querySelectorAll('[data-place]').forEach((b) => {
+    b.onclick = () => { if (state.active === b.dataset.place) return; state.active = b.dataset.place; save(); haptic(); render({ animate: true }); };
+  });
   $('#chip-add', el).onclick = () => openPlaceSheet();
   const hint = $('#add-address-hint', el);
   if (hint) hint.onclick = (e) => { e.preventDefault(); openPlaceSheet(place); };
@@ -377,8 +458,17 @@ function renderQueues() {
       <div class="footnote">Перевірено о ${fmtTime(schedule.fetchedAt)}${day.updated ? ` · графік обленерго від ${esc(day.updated)}` : ''}. Свою чергу можна перевірити на <a href="${HOE_QUEUE_URL}" target="_blank" rel="noopener">сайті обленерго</a>.</div>`;
   }
   el.innerHTML = `<h1 class="large-title">Усі черги<small>${fmtDateHuman(date)}</small></h1>
-    <div class="segmented"><button data-day="today" class="${queuesDay === 'today' ? 'active' : ''}">Сьогодні</button><button data-day="tomorrow" class="${queuesDay === 'tomorrow' ? 'active' : ''}">Завтра</button></div>${body}`;
-  el.querySelectorAll('[data-day]').forEach((b) => { b.onclick = () => { queuesDay = b.dataset.day; renderQueues(); }; });
+    <div class="segmented" style="--n:2;--i:${queuesDay === 'today' ? 0 : 1}"><button data-day="today" class="${queuesDay === 'today' ? 'active' : ''}">Сьогодні</button><button data-day="tomorrow" class="${queuesDay === 'tomorrow' ? 'active' : ''}">Завтра</button></div>${body}`;
+  el.querySelectorAll('[data-day]').forEach((b) => {
+    b.onclick = () => {
+      if (queuesDay === b.dataset.day) return;
+      queuesDay = b.dataset.day;
+      // Спершу зсуваємо повзунок, потім перебудовуємо таблицю з анімацією.
+      el.querySelector('.segmented').style.setProperty('--i', queuesDay === 'today' ? 0 : 1);
+      haptic();
+      setTimeout(() => render({ animate: true }), 160);
+    };
+  });
 }
 
 // ---------- Налаштування ----------
@@ -614,6 +704,10 @@ function openPlaceSheet(existing = null) {
     streetQuery: '',
     houseQuery: '',
   };
+  clearTimeout(closeSheet.t);
+  $('#sheet').classList.remove('closing');
+  $('#sheet-backdrop').classList.remove('closing');
+  $('#sheet').style.transform = '';
   $('#sheet-backdrop').hidden = false;
   $('#sheet').hidden = false;
   document.body.style.overflow = 'hidden';
@@ -622,11 +716,42 @@ function openPlaceSheet(existing = null) {
 }
 
 function closeSheet() {
+  if (!sheet) return;
   sheet = null;
-  $('#sheet').hidden = true;
-  $('#sheet-backdrop').hidden = true;
+  document.activeElement?.blur?.();
+  // Плавно від'їжджає вниз, потім ховаємо.
+  $('#sheet').classList.add('closing');
+  $('#sheet-backdrop').classList.add('closing');
+  clearTimeout(closeSheet.t);
+  closeSheet.t = setTimeout(() => {
+    $('#sheet').hidden = true;
+    $('#sheet-backdrop').hidden = true;
+    $('#sheet').classList.remove('closing');
+    $('#sheet-backdrop').classList.remove('closing');
+    $('#sheet').style.transform = '';
+  }, 260);
   document.body.style.overflow = '';
 }
+
+// Змахнути аркуш униз, щоб закрити (за ручку або заголовок).
+(() => {
+  const el = $('#sheet');
+  let y0 = null, dy = 0;
+  el.addEventListener('touchstart', (e) => {
+    if (!e.target.closest('.grabber, .sheet-head') || e.target.closest('button')) return;
+    y0 = e.touches[0].clientY; dy = 0; el.style.transition = 'none';
+  }, { passive: true });
+  el.addEventListener('touchmove', (e) => {
+    if (y0 == null) return;
+    dy = Math.max(0, e.touches[0].clientY - y0);
+    el.style.transform = `translateY(${dy}px)`;
+  }, { passive: true });
+  el.addEventListener('touchend', () => {
+    if (y0 == null) return;
+    y0 = null; el.style.transition = '';
+    if (dy > 110) closeSheet(); else el.style.transform = '';
+  }, { passive: true });
+})();
 
 function streetResults(q) {
   if (!addressIndex) return [];
@@ -650,7 +775,7 @@ function renderSheet() {
   if (!sheet) return;
   const s = sheet;
   const canSave = !!s.queue;
-  let body = `<div class="segmented"><button data-mode="address" class="${s.mode === 'address' ? 'active' : ''}">За адресою</button><button data-mode="queue" class="${s.mode === 'queue' ? 'active' : ''}">Знаю свою чергу</button></div>`;
+  let body = `<div class="segmented" style="--n:2;--i:${s.mode === 'address' ? 0 : 1}"><button data-mode="address" class="${s.mode === 'address' ? 'active' : ''}">За адресою</button><button data-mode="queue" class="${s.mode === 'queue' ? 'active' : ''}">Знаю свою чергу</button></div>`;
 
   if (s.mode === 'address') {
     if (!addresses) body += `<div class="empty-note">Завантаження бази адрес…</div>`;
@@ -685,16 +810,25 @@ function renderSheet() {
     <div class="name-chips">${['Дім', 'Робота', 'Батьки', 'Дача'].map((n) => `<button class="chip" data-name="${n}">${n}</button>`).join('')}</div>`;
   if (s.existing) body += `<div class="group" style="margin-top:28px"><button class="row danger" id="delete-place"><div class="grow"><div class="title">Видалити</div></div></button></div>`;
 
-  $('#sheet').innerHTML = `<div class="sheet-head"><button id="sheet-cancel" style="text-align:left">Скасувати</button>
+  const scroll = $('.sheet-body')?.scrollTop || 0;
+  $('#sheet').innerHTML = `<div class="grabber" aria-hidden="true"></div><div class="sheet-head"><button id="sheet-cancel" style="text-align:left">Скасувати</button>
       <div class="h-title">${s.existing ? 'Редагувати' : 'Нова адреса'}</div>
       <button class="right" id="sheet-save" ${canSave ? '' : 'disabled'}>Готово</button></div>
-    <div class="sheet-body">${body}</div>`;
+    <div class="sheet-body">${body}</div>
+    <div class="sheet-foot"><button class="btn" id="sheet-save-2" ${canSave ? '' : 'disabled'}>${canSave ? (s.existing ? 'Зберегти' : `Додати · черга ${esc(s.queue)}`) : 'Оберіть адресу або чергу'}</button></div>`;
+  $('.sheet-body').scrollTop = scroll;
 
   const root = $('#sheet');
   $('#sheet-cancel', root).onclick = closeSheet;
   $('#sheet-save', root).onclick = savePlace;
+  $('#sheet-save-2', root).onclick = savePlace;
   root.querySelectorAll('[data-mode]').forEach((b) => {
     b.onclick = () => {
+      if (s.mode === b.dataset.mode) return;
+      root.querySelector('.segmented').style.setProperty('--i', b.dataset.mode === 'address' ? 0 : 1);
+      setTimeout(() => { if (sheet === s) switchMode(); }, 160);
+    };
+    const switchMode = () => {
       s.mode = b.dataset.mode;
       if (s.mode === 'queue') { s.street = null; s.house = null; s.queues = []; }
       else { s.queue = null; loadAddresses().then(renderSheet); }
@@ -775,30 +909,145 @@ function savePlace() {
 }
 
 // ---------- Навігація ----------
+const TAB_TITLES = { home: 'Є світло?', queues: 'Усі черги', settings: 'Налаштування' };
+
 function switchTab(name) {
+  if (name === tab) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
   tab = name;
-  document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tab').forEach((b) => {
+    const on = b.dataset.tab === name;
+    b.classList.toggle('active', on);
+    if (on) { b.classList.remove('bump'); void b.offsetWidth; b.classList.add('bump'); }
+  });
   document.querySelectorAll('.tab-view').forEach((v) => { v.hidden = v.dataset.tab !== name; });
-  render();
+  $('#navbar-title').textContent = TAB_TITLES[name];
+  haptic();
+  render({ animate: true });
   window.scrollTo(0, 0);
+  updateNavbar();
 }
 
-function render() {
+/**
+ * Повна перебудова вкладки. animate — лише при зміні вкладки/місця і першому показі:
+ * інакше анімації появи програвались би при кожному оновленні даних.
+ */
+function render({ animate = false } = {}) {
+  hideTip();
   if (tab === 'home') renderHome();
   else if (tab === 'queues') renderQueues();
   else renderSettings();
+  const view = document.querySelector(`.tab-view[data-tab="${tab}"]`);
+  view.classList.remove('enter');
+  if (animate) {
+    void view.offsetWidth; // перезапуск анімації
+    view.classList.add('enter');
+    clearTimeout(render.t);
+    render.t = setTimeout(() => view.classList.remove('enter'), 1200);
+  }
 }
+
+/** Щохвилинне оновлення без перебудови: відлік, прогрес, «зараз». Якщо стан змінився — повний render. */
+function tick() {
+  const now = Date.now();
+  if (tab === 'home' && state.places.length && schedule) {
+    const m = statusModel(activePlace(), now);
+    if (m.sig !== homeSig) { render(); return; }
+    const cd = $('[data-countdown]'); if (cd) cd.textContent = countdownText(m, now);
+    const p = progressOf(m, now); const pf = $('[data-progress]'); if (pf && p != null) pf.style.width = `${p.toFixed(1)}%`;
+    document.querySelectorAll('[data-rel]').forEach((e) => { e.textContent = relText(+e.dataset.rel, now); });
+  }
+  const mins = kyivParts(now).minutes;
+  document.querySelectorAll('[data-now]').forEach((e) => { e.style.left = `${mins / 14.4}%`; });
+}
+
+const haptic = () => { try { navigator.vibrate?.(8); } catch { /* iOS не підтримує */ } };
 
 document.querySelectorAll('.tab').forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
 $('#sheet-backdrop').onclick = closeSheet;
+// На iOS :active спрацьовує лише за наявності обробника touchstart — для відгуку на натискання.
+document.addEventListener('touchstart', () => {}, { passive: true });
+
+// ---------- Компактний заголовок при прокручуванні ----------
+function updateNavbar() {
+  $('#navbar').classList.toggle('show', window.scrollY > 56);
+}
+window.addEventListener('scroll', () => { updateNavbar(); hideTip(); }, { passive: true });
+
+// ---------- Підказка при дотику до шкали ----------
+function hideTip() { const t = $('#bar-tip'); if (t) t.hidden = true; }
+document.addEventListener('click', (e) => {
+  const wrap = e.target.closest?.('.bar-wrap[data-tips]');
+  if (!wrap) { hideTip(); return; }
+  const rect = wrap.getBoundingClientRect();
+  const min = Math.round(((e.clientX - rect.left) / rect.width) * 1440);
+  const ranges = JSON.parse(wrap.dataset.tips).sort((a, b) => a[0] - b[0]);
+  // Останній збіг — верхній шар (аварія поверх графіка).
+  let hit = null;
+  for (const r of ranges) if (min >= r[0] && min < r[1]) hit = r;
+  if (!hit) {
+    const prevEnd = Math.max(0, ...ranges.filter((r) => r[1] <= min).map((r) => r[1]));
+    const nextStart = Math.min(1440, ...ranges.filter((r) => r[0] > min).map((r) => r[0]));
+    hit = [prevEnd, nextStart, 'є світло'];
+  }
+  const tip = $('#bar-tip');
+  tip.innerHTML = `<b>${fmtMinutes(hit[0])}–${fmtMinutes(hit[1])}</b> · ${esc(hit[2])}`;
+  tip.hidden = false;
+  const w = tip.offsetWidth;
+  tip.style.left = `${Math.min(Math.max(8, e.clientX - w / 2), innerWidth - w - 8)}px`;
+  tip.style.top = `${rect.top - tip.offsetHeight - 8}px`;
+  haptic();
+  clearTimeout(hideTip.t);
+  hideTip.t = setTimeout(hideTip, 2600);
+});
+
+// ---------- «Потягнути, щоб оновити» на головній ----------
+(() => {
+  const ptr = $('#ptr');
+  let startY = null, startX = 0, pull = 0, active = false;
+  const reset = () => {
+    ptr.classList.add('back');
+    ptr.style.setProperty('--pull', '0px');
+    ptr.style.setProperty('--p', 0);
+    $('#view-home').style.transition = '';
+    $('#view-home').style.transform = '';
+    setTimeout(() => ptr.classList.remove('back', 'ready'), 250);
+    startY = null; active = false; pull = 0;
+  };
+  addEventListener('touchstart', (e) => {
+    if (tab !== 'home' || sheet || window.scrollY > 0 || e.touches.length !== 1) return;
+    startY = e.touches[0].clientY; startX = e.touches[0].clientX; active = false;
+  }, { passive: true });
+  addEventListener('touchmove', (e) => {
+    if (startY == null) return;
+    const dy = e.touches[0].clientY - startY, dx = e.touches[0].clientX - startX;
+    if (!active) {
+      if (dy < 6 || Math.abs(dx) > Math.abs(dy) || window.scrollY > 0) { if (dy < 0 || Math.abs(dx) > Math.abs(dy)) startY = null; return; }
+      active = true;
+    }
+    e.preventDefault(); // лише поки тягнемо
+    pull = Math.min(110, dy * 0.45);
+    ptr.style.setProperty('--pull', `${pull}px`);
+    ptr.style.setProperty('--p', Math.min(1, pull / 64).toFixed(3));
+    if (!ptr.classList.contains('ready') && pull > 64) haptic();
+    ptr.classList.toggle('ready', pull > 64);
+    $('#view-home').style.transition = 'none';
+    $('#view-home').style.transform = `translateY(${pull * 0.6}px)`;
+  }, { passive: false });
+  addEventListener('touchend', () => {
+    if (startY == null) return;
+    const go = active && pull > 64;
+    reset();
+    if (go) { haptic(); fetchSchedule({ manual: true }); }
+  }, { passive: true });
+})();
 
 // Оновлення відліку часу та даних.
-setInterval(() => { if (!sheet && tab !== 'settings' && document.visibilityState === 'visible') render(); }, 30_000);
+setInterval(() => { if (!sheet && tab !== 'settings' && document.visibilityState === 'visible') tick(); }, 30_000);
 setInterval(() => { if (document.visibilityState === 'visible') fetchSchedule({ quiet: true }); }, 5 * 60_000);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   if (!schedule || Date.now() - schedule.fetchedAt > 2 * 60_000) fetchSchedule({ quiet: true });
-  else render();
+  else tick();
 });
 
 if ('serviceWorker' in navigator) {
@@ -817,6 +1066,6 @@ if ('serviceWorker' in navigator) {
   }).catch(() => {});
 }
 
-render();
+render({ animate: true });
 fetchSchedule({ quiet: true });
 syncPush();

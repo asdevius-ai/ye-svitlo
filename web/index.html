@@ -17,6 +17,8 @@
   <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
+  <header class="navbar" id="navbar" aria-hidden="true"><span id="navbar-title">Є світло?</span></header>
+  <div class="ptr" id="ptr" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></div>
   <div id="app">
     <section class="tab-view" id="view-home" data-tab="home"></section>
     <section class="tab-view" id="view-queues" data-tab="queues" hidden></section>
@@ -41,6 +43,7 @@
   <div class="sheet-backdrop" id="sheet-backdrop" hidden></div>
   <div class="sheet" id="sheet" role="dialog" aria-modal="true" hidden></div>
   <div class="toast" id="toast" role="status" hidden></div>
+  <div class="bar-tip" id="bar-tip" role="status" hidden></div>
 
   <script type="module" src="js/app.js"></script>
 </body>
